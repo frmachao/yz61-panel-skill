@@ -1,0 +1,20 @@
+#!/bin/sh
+# Preserve original launcher byte-for-byte; never block rcS waiting for touch.
+ROOT=/usr/data/panel-client
+FACTORY=/etc/init.d/.S70YZ61_UPDATE.original
+SUP="$ROOT/early-supervisor.sh"
+case "$1" in
+start)
+    if [ -x "$SUP" ]; then
+        "$SUP" handoff "$ROOT/panel-client" "$FACTORY" </dev/null >/tmp/panel-boot.log 2>&1 &
+    else
+        exec "$FACTORY" start
+    fi
+    ;;
+stop)
+    [ ! -x "$SUP" ] || "$SUP" stop
+    "$FACTORY" stop || true
+    ;;
+*) exec "$FACTORY" "$@" ;;
+esac
+exit 0

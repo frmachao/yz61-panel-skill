@@ -1,0 +1,26 @@
+#!/bin/sh
+# Factory S70 remains unchanged. Missing/disabled package always boots stock.
+ROOT=/usr/data/panel-client
+case "$1" in
+start)
+    [ -f "$ROOT/enabled" ] && [ -x "$ROOT/panel-client" ] && [ -x "$ROOT/boot-supervisor.sh" ] || exit 0
+    (
+        # Let factory services start first, including S98startapp, then hand off.
+        for i in $(seq 1 30); do
+            if pidof YZ61_UPDATE >/dev/null && pidof app_main >/dev/null; then
+                sleep 5
+                exec "$ROOT/boot-supervisor.sh" "$ROOT/panel-client"
+            fi
+            sleep 2
+        done
+    ) </dev/null >/tmp/panel-boot.log 2>&1 &
+    ;;
+stop)
+    if [ -f /tmp/panel-client/preview.pid ]; then
+        pid=$(cat /tmp/panel-client/preview.pid)
+        case "$pid" in ''|*[!0-9]*) ;; *) kill -TERM "$pid" 2>/dev/null || true ;; esac
+    fi
+    ;;
+*) exit 1 ;;
+esac
+exit 0

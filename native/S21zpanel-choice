@@ -1,0 +1,20 @@
+#!/bin/sh
+# Starts after S21mount; return immediately so factory rcS services continue.
+ROOT=/usr/data/panel-client
+RUNTIME=/tmp/panel-client
+SUP="$ROOT/early-supervisor.sh"
+case "$1" in
+start)
+    [ -x "$SUP" ] && "$SUP" allowed "$ROOT/panel-client" || exit 0
+    mkdir -p "$RUNTIME" && chmod 700 "$RUNTIME" || exit 0
+    # S70 only waits for a chooser that was actually requested this boot.
+    [ ! -f "$RUNTIME/choice.started" ] || exit 0
+    touch "$RUNTIME/choice.started" || exit 0
+    "$SUP" choose "$ROOT/panel-client" </dev/null >/tmp/panel-choice.log 2>&1 &
+    ;;
+stop)
+    [ ! -x "$SUP" ] || "$SUP" stop-choice
+    ;;
+*) exit 1 ;;
+esac
+exit 0

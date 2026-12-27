@@ -1,0 +1,12 @@
+.DS_Store
+.tools/
+.venv/
+__pycache__/
+work/
+backup/
+firmware/
+shots/
+*.part
+key/
+.secrets/
+*.env
