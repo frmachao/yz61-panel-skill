@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from device_common import ROOT, require_panel, run_adb, shell
+from device_common import ROOT, require_panel, require_panel_binary, require_panel_hardware, run_adb, shell
 
 PERSIST = '/usr/data/panel-client'
 INIT = '/etc/init.d/S70YZ61_UPDATE'
@@ -74,9 +74,6 @@ def main():
     if args.with_netease and args.action != 'install':
         parser.error('--with-netease only applies to install')
     require_panel()
-    if args.action == 'check':
-        print('Compatible YZ61 software fingerprint. Confirm the physical V3.2 label before deploying.')
-        return
     if args.action == 'status':
         print(shell(f'if test -f {PERSIST}/enabled; then echo ENABLED; else echo DISABLED; fi; '
                     f'sha256sum {INIT} {FACTORY} {EARLY_INIT} /usr/bin/uirun.sh 2>/dev/null || true; '
@@ -95,16 +92,28 @@ def main():
         raise RuntimeError('Unexpected S71 entry; refusing boot changes')
     if remote_digest('/usr/bin/uirun.sh') != UIRUN_HASH:
         raise RuntimeError('Factory UI launcher changed; refusing boot changes')
+    if args.action == 'check':
+        require_panel_hardware()
+        if exists(FACTORY):
+            if remote_digest(FACTORY) != FACTORY_HASH:
+                raise RuntimeError('Factory backup checksum mismatch')
+        elif current_init_hash != FACTORY_HASH:
+            raise RuntimeError('Factory backup missing; refusing boot changes')
+        print('Verified software fingerprint and launchers. Confirm matching board hardware and GPIO wiring before deploying; the product label alone is not decisive.')
+        return
     if args.action == 'backup':
         take_backup()
         return
     if args.action == 'install':
+        require_panel_hardware()
         verify_backup()
         required = [ROOT / '.tools/build/bluetooth-agent', ROOT / '.tools/build/native/panel-client']
         if args.with_netease:
             required.append(ROOT / '.tools/build/netease-client')
         if not all(path.is_file() for path in required):
             raise RuntimeError('Build the selected panel components before installing')
+        for path in required:
+            require_panel_binary(path)
 
     # Preserve the sole known-good factory launcher outside rcS's S??* glob.
     if not exists(FACTORY):

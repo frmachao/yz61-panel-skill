@@ -5,7 +5,7 @@ import argparse
 import json
 import subprocess
 
-from device_common import ADB, ROOT, require_panel
+from device_common import ADB, ROOT, require_panel, require_panel_binary, require_panel_hardware
 REMOTE = "/tmp/panel-client"
 
 
@@ -46,6 +46,8 @@ def main():
     if not 5 <= args.seconds <= 1800:
         parser.error("--seconds must be between 5 and 1800")
     require_panel()
+    require_panel_hardware()
+    require_panel_binary(ROOT / ".tools/build/native/panel-client")
     (ROOT / "work").mkdir(mode=0o700, exist_ok=True)
 
     adb("shell", "mkdir -p /tmp/panel-client")

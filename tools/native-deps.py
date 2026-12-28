@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Prepare pinned native UI dependencies on macOS arm64."""
+"""Prepare pinned native UI dependencies on supported hosts."""
 
 import hashlib
 from pathlib import Path
-import platform
 import subprocess
 import tarfile
+from host_platform import host_ids
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".tools"
 ZIG_VERSION = "0.14.1"
-ZIG_SHA = "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa"
+# https://ziglang.org/download/index.json — Zig 0.14.1 official archives
+ZIG_SHA = {
+    "aarch64-macos": "39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa",
+    "x86_64-macos": "b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43",
+    "aarch64-linux": "f7a654acc967864f7a050ddacfaa778c7504a0eca8d2b678839c21eea47c992b",
+    "x86_64-linux": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c",
+}
 LVGL_COMMIT = "7f07a129e8d77f4984fff8e623fd5be18ff42e74"
 CJSON_HASHES = {
     "cJSON.c": "75c51de8fa40ac9d7a99319c6330719bd692eb81c0a869265f3d4c682533f9b9",
@@ -20,7 +26,8 @@ CJSON_HASHES = {
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def fetch(url, destination, digest):
@@ -39,12 +46,11 @@ def fetch(url, destination, digest):
 
 
 def main():
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise RuntimeError("This host toolchain is pinned to macOS arm64")
-    zig = LOCAL / f"zig-aarch64-macos-{ZIG_VERSION}"
+    _, _, host = host_ids()
+    zig = LOCAL / f"zig-{host}-{ZIG_VERSION}"
     if not (zig / "zig").exists():
-        archive = LOCAL / "downloads" / f"zig-aarch64-macos-{ZIG_VERSION}.tar.xz"
-        fetch(f"https://ziglang.org/download/{ZIG_VERSION}/{archive.name}?download=1", archive, ZIG_SHA)
+        archive = LOCAL / "downloads" / f"zig-{host}-{ZIG_VERSION}.tar.xz"
+        fetch(f"https://ziglang.org/download/{ZIG_VERSION}/{archive.name}?download=1", archive, ZIG_SHA[host])
         with tarfile.open(archive) as source:
             source.extractall(LOCAL, filter="data")
     version = subprocess.check_output([str(zig / "zig"), "version"], text=True).strip()
