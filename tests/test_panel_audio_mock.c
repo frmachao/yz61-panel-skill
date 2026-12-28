@@ -90,13 +90,38 @@ static int mock_ioctl(int fd, unsigned long cmd, ...)
 static int mock_nanosleep(const struct timespec *a, struct timespec *b)
 { (void)a;(void)b;return 0; }
 
-static char calls[8][512];
+static char calls[64][512];
 static unsigned call_count;
+static bool simulate_bt, mock_bt_powered, mock_bt_connected, reject_power_readback;
 static FILE *mock_popen(const char *cmd, const char *mode)
 {
-    assert(!strcmp(mode, "r") && call_count < 8);
+    assert(!strcmp(mode, "r") && call_count < 64);
     snprintf(calls[call_count++], sizeof(calls[0]), "%s", cmd);
-    return tmpfile();
+    FILE *f = tmpfile();
+    assert(f);
+    if (simulate_bt) {
+        if (strstr(cmd, "Powered variant:boolean:true") && !reject_power_readback)
+            mock_bt_powered=true;
+        if (strstr(cmd, "Powered variant:boolean:false") && !reject_power_readback) {
+            mock_bt_powered=false; mock_bt_connected=false;
+        }
+        if (strstr(cmd, "GetManagedObjects")) {
+            fprintf(f,
+                "         object path \"/org/bluez/hci0\"\n"
+                "               string \"org.bluez.Adapter1\"\n"
+                "                     string \"Powered\"\n"
+                "                     variant boolean %s\n"
+                "         object path \"/org/bluez/hci0/dev_TEST\"\n"
+                "               string \"org.bluez.Device1\"\n"
+                "                     string \"Connected\"\n"
+                "                     variant boolean %s\n"
+                "                     string \"Paired\"\n"
+                "                     variant boolean true\n",
+                mock_bt_powered ? "true" : "false", mock_bt_connected ? "true" : "false");
+            rewind(f);
+        }
+    }
+    return f;
 }
 static int mock_pclose(FILE *f) { return fclose(f); }
 
@@ -111,6 +136,23 @@ static void test_pairing(void)
     assert(panel_audio_pairing(false));
     assert(call_count == 5 && strstr(calls[3], "Discoverable variant:boolean:false"));
     assert(strstr(calls[4], "Pairable variant:boolean:false"));
+}
+
+static void test_bt_power_gate(void)
+{
+    simulate_bt=true; mock_bt_powered=true; mock_bt_connected=true;
+    unsigned first=call_count;
+    assert(panel_audio_bt_power(false));
+    assert(!mock_bt_powered && !mock_bt_connected);
+    assert(panel_audio_bt_power(false)); /* idempotent */
+    assert(panel_audio_bt_power(true));
+    assert(mock_bt_powered);
+    reject_power_readback=true;
+    assert(!panel_audio_bt_power(false)); /* method success is insufficient */
+    assert(mock_bt_powered);
+    for (unsigned i=first;i<call_count;i++)
+        assert(!strstr(calls[i],"RemoveDevice")); /* never forget pairings */
+    simulate_bt=false;
 }
 
 static void test_amp(void)
@@ -169,9 +211,13 @@ static void test_bluez(void)
         "                              variant string \"Actual song\"\n"
         "                              string \"Artist\"\n"
         "                              variant string \"Actual artist\"\n"
+        "                              string \"Duration\"\n"
+        "                              variant uint32 185000\n"
         "                     ]\n"
         "                     string \"Status\"\n"
         "                     variant string \"paused\"\n"
+        "                     string \"Position\"\n"
+        "                     variant uint32 63000\n"
         "         object path \"/org/bluez/hci0/dev_GOOD\"\n"
         "               string \"org.bluez.Device1\"\n"
         "                     string \"Alias\"\n"
@@ -194,6 +240,13 @@ static void test_bluez(void)
     assert(!strcmp(s.device, "My phone") && !strcmp(s.title, "Actual song"));
     assert(!strcmp(s.artist, "Actual artist") && !strcmp(s.status, "paused"));
     assert(!strcmp(s.playback_status, s.status));
+    assert(s.position_known && s.position_ms == 63000);
+    assert(s.duration_known && s.duration_ms == 185000);
+    uint32_t ms;
+    assert(bt_milliseconds("variant uint32 0\n", &ms) && ms == 0);
+    assert(!bt_milliseconds("variant uint32 4294967295\n", &ms));
+    assert(!bt_milliseconds("variant uint32 -1\n", &ms));
+    assert(!bt_milliseconds("variant uint32 23invalid\n", &ms));
 }
 
 static void test_alias(void)
@@ -226,5 +279,6 @@ int main(void)
     test_bluez();
     test_alias();
     test_pairing();
+    test_bt_power_gate();
     puts("panel_audio mock tests passed");
 }

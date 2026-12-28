@@ -18,11 +18,14 @@ import (
 )
 
 type directFixture struct {
-	t          *testing.T
-	paths      []string
-	polls      int
-	imageCalls int
-	audioCalls int
+	t             *testing.T
+	paths         []string
+	polls         int
+	imageCalls    int
+	dailyReply    string
+	playlistReply string
+	accountReply  string
+	audioCalls    int
 }
 
 func (f *directFixture) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -93,6 +96,9 @@ func (f *directFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			f.t.Fatal("session absent")
 		}
 		reply = `{"code":200,"profile":{"userId":9007199254740993,"nickname":"fixture-user","phone":"private-example"}}`
+		if f.accountReply != "" {
+			reply = f.accountReply
+		}
 	case "/api/user/playlist":
 		if dText(data["uid"]) != "9007199254740993" {
 			f.t.Fatal("account id lost")
@@ -100,10 +106,16 @@ func (f *directFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 		reply = `{"code":200,"playlist":[{"id":123,"name":"fixture playlist","trackCount":2,"coverImgUrl":"https://p1.music.126.net/playlist.jpg"}],"more":false}`
 	case "/api/v6/playlist/detail":
 		reply = `{"code":200,"playlist":{"tracks":[{"id":456,"name":"fixture track","dt":1000,"ar":[{"name":"fixture artist"}],"al":{"picUrl":"http://p1.music.126.net/first.jpg"},"url":"https://example.invalid/do-not-stream"}],"trackIds":[{"id":456},{"id":457}]}}`
+		if f.playlistReply != "" {
+			reply = f.playlistReply
+		}
 	case "/api/v3/song/detail":
 		reply = `{"code":200,"songs":[{"id":457,"name":"second fixture"}]}`
 	case "/api/v3/discovery/recommend/songs":
 		reply = `{"code":200,"data":{"dailySongs":[{"id":789,"name":"fixture daily","al":{"picUrl":"https://p1.music.126.net/daily.jpg"}}]}}`
+		if f.dailyReply != "" {
+			reply = f.dailyReply
+		}
 	case "/api/song/enhance/player/url/v1":
 		if dText(data["ids"]) != "[456]" || dText(data["encodeType"]) != "mp3" {
 			f.t.Fatal("playback request parameters")
@@ -280,5 +292,130 @@ func TestDirectCoverAllowlist(t *testing.T) {
 		if directImage(s) != "" {
 			t.Fatal("unsafe artwork accepted")
 		}
+	}
+}
+
+// All account/session material below is generated for the fixture in t.TempDir.
+// This does not read a device session or send any real provider request.
+func syntheticSavedBridge(t *testing.T, f *directFixture) (*bridge, *directTransport) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "synthetic-session.json")
+	seed, err := makeDirectTransport(file, f, directImageFixture{f}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.saved.UserID = "9007199254740993"
+	seed.saved.Cookies = map[string]string{"MUSIC_U": "fake-session-token"}
+	if err := seed.persist(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := makeDirectTransport(file, f, directImageFixture{f}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bridge{g: newMetadataClient(restarted), dir: t.TempDir(), s: blank("netease", nil, 0)}
+	b.s.Status = "restoring"
+	t.Cleanup(b.cancelCovers)
+	return b, restarted
+}
+
+func TestRestoreSavedSession(t *testing.T) {
+	f := &directFixture{t: t, accountReply: `{"code":503}`}
+	b, d := syntheticSavedBridge(t, f)
+	if err := b.publish(); err != nil {
+		t.Fatal(err)
+	}
+	read, err := os.ReadFile(filepath.Join(b.dir, "state.json"))
+	if err != nil || !bytes.Contains(read, []byte(`"status":"restoring"`)) {
+		t.Fatal("startup state not restoring")
+	}
+	b.refresh()
+	if b.s.Status != "restoring" || b.s.PlaybackReady || b.s.QRURL != "" || refreshInterval(b.s.Status) != 5*time.Second {
+		t.Fatalf("temporary error became signed-out: %s", b.s.Status)
+	}
+	// A stale scan tap cannot start QR when a saved login is still unresolved.
+	b.login()
+	if b.s.Status != "restoring" || b.s.QRURL != "" || d.saved.Cookies["MUSIC_U"] == "" {
+		t.Fatal("temporary failure lost the saved login or created QR")
+	}
+	for _, path := range f.paths {
+		if path != "/api/w/nuser/account/get" {
+			t.Fatalf("unintended login route: %s", path)
+		}
+	}
+	// A malformed success response also cannot prove session expiry.
+	f.accountReply = `{"code":200}`
+	b.handle(event{ID: 1, Action: "provider", Resource: "netease"})
+	if b.s.Status != "restoring" || d.saved.Cookies["MUSIC_U"] == "" {
+		t.Fatal("malformed response discarded saved session")
+	}
+	f.accountReply = ""
+	// Explicit reselect/reconnect retries immediately, without starting QR.
+	b.handle(event{ID: 2, Action: "provider", Resource: "netease"})
+	if b.s.Status != "logged_in" || !b.s.PlaybackReady || b.s.QRURL != "" || len(b.s.Playlists) != 2 || b.s.EventAck != 2 {
+		t.Fatal("saved session did not recover")
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for b.coverResults != nil && time.Now().Before(deadline) {
+		b.coverPollAt = time.Time{}
+		b.pollCovers()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if b.coverResults != nil {
+		t.Fatal("synthetic cover worker stalled")
+	}
+	for _, path := range f.paths {
+		if strings.Contains(path, "/login/qrcode/") {
+			t.Fatal("restore entered QR flow")
+		}
+	}
+}
+
+func TestRestoreDefinitiveStates(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, status string
+		kept                bool
+	}{
+		{"expired", `{"code":401}`, "unauthorized", false},
+		{"security check", `{"code":405}`, "verification_required", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &directFixture{t: t, accountReply: tc.reply}
+			b, d := syntheticSavedBridge(t, f)
+			b.refresh()
+			if b.s.Status != tc.status || b.s.PlaybackReady || b.s.QRURL != "" || (d.saved.Cookies["MUSIC_U"] != "") != tc.kept {
+				t.Fatalf("unexpected definitive state: %s", b.s.Status)
+			}
+			saved, err := directReadSession(d.file)
+			if err != nil || (saved.Cookies["MUSIC_U"] != "") != tc.kept {
+				t.Fatal("session persistence changed incorrectly")
+			}
+			if tc.kept {
+				b.login()
+				if b.s.Status != "verification_required" || b.s.QRURL != "" {
+					t.Fatal("security verification entered QR flow")
+				}
+			}
+		})
+	}
+	f := &directFixture{t: t}
+	d, err := makeDirectTransport(filepath.Join(t.TempDir(), "empty-session.json"), f, directImageFixture{f}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := bridge{g: newMetadataClient(d), dir: t.TempDir(), s: blank("netease", nil, 0)}
+	b.s.Status = "restoring"
+	b.refresh()
+	if b.s.Status != "unconfigured" || b.s.PlaybackReady || len(f.paths) != 0 {
+		t.Fatal("empty session is not definitively signed out")
+	}
+	d.qr = directQR{id: "synthetic-expired", status: "waiting", expires: time.Now().Add(-time.Minute)}
+	b.refresh()
+	if b.s.Status != "unconfigured" {
+		t.Fatal("expired QR stuck in restoring")
 	}
 }

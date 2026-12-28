@@ -53,6 +53,7 @@ type playbackState struct {
 	Artist     string `json:"artist,omitempty"`
 	PlaylistID string `json:"playlist_id,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
+	PositionMs *int64 `json:"position_ms,omitempty"` // actual local MPlayer sample
 	Message    string `json:"message,omitempty"`
 }
 
@@ -354,14 +355,17 @@ func (s *audioStream) serve(w http.ResponseWriter, r *http.Request) {
 // is the MPlayer slave command channel and its stdout contains the real
 // "Starting playback..." line used to confirm decoding began.
 type audioPlayer struct {
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	lines   chan string
-	exited  chan error
-	done    chan struct{}
-	once    sync.Once
-	bad     bool
-	started bool
+	cmd              *exec.Cmd
+	in               io.WriteCloser
+	lines            chan string
+	exited           chan error
+	done             chan struct{}
+	once             sync.Once
+	bad              bool
+	started          bool
+	positionQueryAt  time.Time
+	positionSampleAt time.Time
+	positionMisses   int
 }
 
 func startAudioPlayer(streamURL string) (*audioPlayer, error) {
@@ -550,7 +554,32 @@ func (b *bridge) startQueueIndex(index int) {
 	b.s.Playback.Message = ""
 }
 
+// Accept only a real local slave response. No position is estimated from
+// wall-clock time, and missing/invalid responses stay unavailable.
+func reportedPosition(line string) (int64, bool) {
+	const prefix = "ANS_TIME_POSITION="
+	if !strings.HasPrefix(line, prefix) {
+		return 0, false
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, prefix)), 64)
+	if err != nil || !(seconds >= 0 && seconds <= 86400) {
+		return 0, false
+	}
+	return int64(seconds * 1000), true
+}
+
 func (b *bridge) handlePlayerLine(line string) {
+	if ms, ok := reportedPosition(line); ok {
+		if b.player != nil && b.player.started && (b.s.Playback.Status == "playing" || b.s.Playback.Status == "paused") {
+			if b.s.Playback.DurationMs > 0 && ms > b.s.Playback.DurationMs+2000 {
+				return
+			}
+			b.s.Playback.PositionMs = &ms
+			b.player.positionSampleAt = time.Now()
+			b.player.positionMisses = 0
+		}
+		return
+	}
 	lower := strings.ToLower(line)
 	if strings.Contains(lower, "could not open/initialize audio device") ||
 		strings.Contains(lower, "failed to initialize audio driver") ||
@@ -610,6 +639,24 @@ drained:
 			b.playbackError("播放中断，请重试")
 		}
 	default:
+		// This read-only slave query refers only to the already-running local
+		// player; it neither starts playback nor opens any media URL.
+		// Never query on a paused player: retain its last confirmed sample.
+		if player.started && b.s.Playback.Status == "playing" {
+			now := time.Now()
+			if b.s.Playback.PositionMs != nil && now.Sub(player.positionSampleAt) > 5*time.Second {
+				b.s.Playback.PositionMs = nil
+			}
+			if player.positionMisses < 3 && now.Sub(player.positionQueryAt) >= 2*time.Second {
+				if !player.positionQueryAt.IsZero() && player.positionSampleAt.Before(player.positionQueryAt) {
+					player.positionMisses++
+				}
+				player.positionQueryAt = now
+				if player.positionMisses < 3 && !player.send("pausing_keep_force get_time_pos") {
+					player.positionMisses = 3
+				}
+			}
+		}
 	}
 }
 

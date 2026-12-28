@@ -11,9 +11,9 @@ extern char **environ;
 #define KEY_DIR "/sys/class/gpio/gpio43/direction"
 #define KEY_VALUE "/sys/class/gpio/gpio43/value"
 
-enum { DEBOUNCE_MS = 30, LONG_PRESS_MS = 3000, MAX_SAMPLE_GAP_MS = 250 };
+enum { DEBOUNCE_MS = 30, LONG_PRESS_MS = 3000, MAX_SAMPLE_GAP_MS = 250, ARM_RELEASE_MS = 1000 };
 static int key_fd = -1;
-static bool armed;
+static bool initialized, armed;
 static bool candidate_pressed, pressed, long_sent;
 static uint64_t candidate_since, pressed_since, last_sample_at;
 
@@ -32,35 +32,40 @@ bool panel_power_open(void)
         (void)write_setting("/sys/class/gpio/export", "43", 2);
     if (!write_setting(KEY_DIR, "in", 2)) return false;
     key_fd = open(KEY_VALUE, O_RDONLY | O_CLOEXEC);
+    /* Do not inherit a press across initialization or a reopen. */
+    initialized = armed = pressed = candidate_pressed = long_sent = false;
+    candidate_since = pressed_since = last_sample_at = 0;
     return key_fd >= 0;
 }
 
-/* A boot-time hold, read error or sampling gap during a press requires a new release. */
+/* A reboot must not turn a carried-over low key level (or a brief high
+ * glitch while held) into a new power-off. Require a full second of
+ * continuously sampled release before accepting a new press. */
 static enum panel_power_press sample_key(char level, uint64_t now)
 {
-    bool interrupted_press = (candidate_pressed || pressed) && now - last_sample_at > MAX_SAMPLE_GAP_MS;
+    bool valid = level == '0' || level == '1';
+    bool gap = initialized && (now < last_sample_at || now - last_sample_at > MAX_SAMPLE_GAP_MS);
+    bool down = level != '1';
     last_sample_at = now;
-    if (interrupted_press || (level != '0' && level != '1')) {
-        armed = false;
-        pressed = false;
-        candidate_pressed = true;
+    if (!initialized || !valid || (gap && (!armed || candidate_pressed || pressed))) {
+        initialized = true;
+        armed = pressed = long_sent = false;
+        candidate_pressed = down;
         candidate_since = now;
         return PANEL_POWER_NONE;
     }
-
-    bool down = level == '0';
     if (down != candidate_pressed) {
         candidate_pressed = down;
         candidate_since = now;
     }
-    if (now - candidate_since < DEBOUNCE_MS) return PANEL_POWER_NONE;
     if (!armed) {
-        if (!down) {
+        if (!down && now - candidate_since >= ARM_RELEASE_MS) {
             armed = true;
             pressed = false;
         }
         return PANEL_POWER_NONE;
     }
+    if (now - candidate_since < DEBOUNCE_MS) return PANEL_POWER_NONE;
     if (down != pressed) {
         pressed = down;
         if (down) {
@@ -76,6 +81,7 @@ static enum panel_power_press sample_key(char level, uint64_t now)
     }
     return PANEL_POWER_NONE;
 }
+
 
 enum panel_power_press panel_power_poll(uint64_t now)
 {

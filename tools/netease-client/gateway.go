@@ -186,6 +186,7 @@ type track struct {
 	Artist            string `json:"artist"`
 	Duration          int64  `json:"duration_ms,omitempty"`
 	PlaybackAvailable *bool  `json:"playback_available,omitempty"`
+	coverOpaque       string // private metadata; retained in track/queue copies, never written to state
 }
 type providersResponse struct {
 	Providers []descriptor `json:"providers"`
@@ -196,7 +197,8 @@ type playlistsResponse struct {
 	Partial   bool           `json:"partial"`
 }
 type tracksResponse struct {
-	Tracks []track `json:"tracks"`
+	Tracks     []track           `json:"tracks"`
+	CoverPaths map[string]string `json:"cover_paths,omitempty"`
 }
 type loginResponse struct {
 	SessionID string `json:"session_id"`

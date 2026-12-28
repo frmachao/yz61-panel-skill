@@ -2,6 +2,7 @@
 #define PANEL_AUDIO_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     PANEL_AUDIO_DIGITAL,   /* SoC output: local / Bluetooth / cloud */
@@ -23,6 +24,8 @@ typedef struct {
     char artist[160];
     char playback_status[24];   /* Same BlueZ value as status */
     char status[24];    /* BlueZ MediaPlayer1.Status; empty if unavailable */
+    bool position_known, duration_known;
+    uint32_t position_ms, duration_ms; /* Only if reported by this remote player */
 } panel_audio_state_t;
 
 /* These return false on unsupported hardware or unsuccessful operations. */
@@ -45,6 +48,8 @@ int panel_audio_set_tone(bool treble, int delta);
 bool panel_audio_alias_valid(const char *name);
 bool panel_audio_set_alias(const char *name); /* True only on exact readback */
 bool panel_audio_pairing(bool enabled);
+/* Power gate for exclusive source selection; saved pairings are retained. */
+bool panel_audio_bt_power(bool enabled);
 void panel_audio_agent_start(void);
 bool panel_audio_agent_ready(void);
 void panel_audio_agent_stop(void);

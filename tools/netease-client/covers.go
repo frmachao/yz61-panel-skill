@@ -25,10 +25,11 @@ const (
 	maxCoverPixels    = 1024 * 1024
 	maxThumbnailBytes = 64 * 1024
 	coverCacheLimit   = 60
+	dailyCoverRefresh = 5 * time.Minute
 )
 
-type coverJob struct{ playlistID, opaque string }
-type coverResult struct{ playlistID, path string }
+type coverJob struct{ playlistID, opaque, trackID string }
+type coverResult struct{ playlistID, path, trackID, opaque string }
 
 // Only the documented relative route and a single opaque ID are allowed.
 // This also rejects URLs, traversal attempts, extra query parameters and fragments.
@@ -46,7 +47,32 @@ func coverID(path string) (string, bool) {
 	}
 	return q.Get("id"), true
 }
-func (g *gateway) thumbnail(ctx context.Context, id string) ([]byte, error) {
+
+// Only daily recommendations need revalidation: the opaque playlist ID itself
+// does not change when the first recommendation (and its artwork) changes.
+func (g *gateway) coverVersion(ctx context.Context, id string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	r, err := g.request(ctx, "HEAD", "covers", url.Values{"id": {id}})
+	if err != nil {
+		return "", err
+	}
+	resp, err := g.artwork.Do(r)
+	if err != nil {
+		return "", errors.New("cover unavailable")
+	}
+	defer resp.Body.Close()
+	tag := resp.Header.Get("ETag")
+	if resp.StatusCode != 200 || len(tag) != 66 || tag[0] != '"' || tag[65] != '"' {
+		return "", errors.New("cover unavailable")
+	}
+	if _, err := hex.DecodeString(tag[1:65]); err != nil {
+		return "", errors.New("invalid cover version")
+	}
+	return tag, nil
+}
+
+func (g *gateway) thumbnail(ctx context.Context, id, version string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	r, err := g.request(ctx, "GET", "covers", url.Values{"id": {id}})
@@ -62,6 +88,9 @@ func (g *gateway) thumbnail(ctx context.Context, id string) ([]byte, error) {
 	typ, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || resp.StatusCode != 200 || (typ != "image/png" && typ != "image/jpeg") {
 		return nil, errors.New("unsupported artwork")
+	}
+	if version != "" && resp.Header.Get("ETag") != version {
+		return nil, errors.New("cover changed while downloading")
 	}
 	if resp.ContentLength > maxCoverBytes {
 		return nil, errors.New("cover too large")
@@ -181,6 +210,53 @@ func pruneCovers(dir string) {
 		}
 	}
 }
+func trackCoverTag(opaque string) string {
+	if !strings.HasPrefix(opaque, directTrackArtPrefix) {
+		return ""
+	}
+	hexID := strings.TrimPrefix(opaque, directTrackArtPrefix)
+	if len(hexID) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(hexID); err != nil {
+		return ""
+	}
+	return `"` + hexID + `"`
+}
+
+// Artwork follows an exact playback track ID, not the selected playlist's
+// first cover. Schedule only one current-track request, ahead of playlist work.
+func (b *bridge) syncCurrentCover() {
+	id, opaque := b.s.Playback.TrackID, ""
+	if b.s.Status == "logged_in" && b.s.Playback.Status != "idle" && validID(id) {
+		for _, list := range [][]track{b.queue, b.s.Tracks} {
+			for _, t := range list {
+				if t.ID == id && trackCoverTag(t.coverOpaque) != "" {
+					opaque = t.coverOpaque
+					break
+				}
+			}
+			if opaque != "" {
+				break
+			}
+		}
+	} else {
+		id = ""
+	}
+	if id != b.currentCoverTrackID || opaque != b.currentCoverOpaque {
+		b.cancelCovers()
+		b.currentCoverTrackID, b.currentCoverOpaque, b.currentCoverPath = id, opaque, ""
+		b.currentCoverJob = nil
+		if id != "" && opaque != "" {
+			b.currentCoverJob = &coverJob{trackID: id, opaque: opaque}
+		}
+		b.resumeCovers()
+	}
+	b.s.CurrentCoverFile, b.s.CurrentCoverTrackID = "", ""
+	if id != "" && b.currentCoverPath != "" {
+		b.s.CurrentCoverFile, b.s.CurrentCoverTrackID = b.currentCoverPath, id
+	}
+}
 func (b *bridge) cancelCovers() {
 	if b.coverCancel != nil {
 		b.coverCancel()
@@ -192,13 +268,38 @@ func (b *bridge) cancelCovers() {
 func (b *bridge) queueCovers(jobs []coverJob) {
 	b.cancelCovers()
 	b.coverJobs = jobs
+	b.dailyCoverJob = nil
+	for _, job := range jobs {
+		if job.playlistID == directDailyID {
+			j := job
+			b.dailyCoverJob = &j
+			b.dailyCoverAt = time.Now().Add(dailyCoverRefresh)
+			break
+		}
+	}
 	b.resumeCovers()
 }
 func (b *bridge) resumeCovers() {
-	if b.s.Status != "logged_in" || b.coverResults != nil || len(b.coverJobs) == 0 {
+	if b.s.Status != "logged_in" || b.coverResults != nil {
 		return
 	}
+	if b.dailyCoverJob != nil && !time.Now().Before(b.dailyCoverAt) {
+		queued := false
+		for _, job := range b.coverJobs {
+			if job.playlistID == directDailyID {
+				queued = true
+				break
+			}
+		}
+		if !queued {
+			b.coverJobs = append([]coverJob{*b.dailyCoverJob}, b.coverJobs...)
+		}
+		b.dailyCoverAt = time.Now().Add(dailyCoverRefresh)
+	}
 	jobs := append([]coverJob(nil), b.coverJobs...)
+	if b.currentCoverJob != nil {
+		jobs = append([]coverJob{*b.currentCoverJob}, jobs...)
+	}
 	if len(jobs) == 0 {
 		return
 	}
@@ -211,7 +312,7 @@ func (b *bridge) resumeCovers() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b.coverCancel = cancel
-	results := make(chan coverResult, 30)
+	results := make(chan coverResult, 31)
 	b.coverResults = results
 	g, provider := b.g, b.s.Provider
 	if b.coverSlot == nil {
@@ -233,10 +334,31 @@ func (b *bridge) resumeCovers() {
 			if ctx.Err() != nil {
 				return
 			}
-			path := cacheFilename(dir, provider, job.opaque)
-			result := coverResult{playlistID: job.playlistID}
+			result := coverResult{playlistID: job.playlistID, trackID: job.trackID, opaque: job.opaque}
+			version, key := "", job.opaque
+			if job.trackID != "" {
+				version = trackCoverTag(job.opaque)
+			}
+			if job.playlistID == directDailyID {
+				var err error
+				version, err = g.coverVersion(ctx, job.opaque)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					// A recommendation without a usable image must not keep yesterday's cover.
+					select {
+					case results <- result:
+					case <-ctx.Done():
+						return
+					}
+					continue
+				}
+				key = directDailyID + ":" + version
+			}
+			path := cacheFilename(dir, provider, key)
 			if !cachedThumbnail(path) {
-				data, err := g.thumbnail(ctx, job.opaque)
+				data, err := g.thumbnail(ctx, job.opaque, version)
 				if ctx.Err() != nil {
 					return
 				}
@@ -275,6 +397,16 @@ func (b *bridge) pollCovers() {
 			if !ok {
 				b.cancelCovers()
 				return
+			}
+			if r.trackID != "" {
+				if r.trackID == b.currentCoverTrackID && r.opaque == b.currentCoverOpaque {
+					b.currentCoverPath = r.path
+					b.currentCoverJob = nil
+				}
+				continue
+			}
+			if r.playlistID == directDailyID {
+				b.dailyCoverAt = time.Now().Add(dailyCoverRefresh)
 			}
 			for i, job := range b.coverJobs {
 				if job.playlistID == r.playlistID {

@@ -18,6 +18,13 @@ int local_index(void);
 bool local_active(void);
 bool local_paused(void);
 bool local_error(void);
+/* Samples are real MPlayer slave responses: unknown values are -1. */
+bool local_progress(int *elapsed_ms, int *duration_ms);
+bool local_seek(int position_ms);
+enum local_repeat_mode { LOCAL_REPEAT_OFF, LOCAL_REPEAT_ALL, LOCAL_REPEAT_ONE };
+enum local_repeat_mode local_repeat(void);
+void local_repeat_set(enum local_repeat_mode mode);
+/* True on process/track transitions, not every progress sample. */
 bool local_poll(void);
 void local_play(int index);
 void local_toggle(void);

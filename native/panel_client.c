@@ -6,6 +6,7 @@
 #include "panel_settings.h"
 #include "panel_touch.h"
 #include "panel_playlist_cover.h"
+#include "panel_source.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -20,15 +21,22 @@
 #define STATE_PATH "/tmp/panel-client/state.json"
 #define EVENT_PATH "/tmp/panel-client/event.json"
 
-#define BG 0x121815
-#define SURFACE 0x1d2822
-#define SECONDARY 0x29372e
-#define TEXT 0xf0f6ee
-#define MUTED 0xa2b4a7
-#define ACCENT 0xc3f0c4
-#define ON_ACCENT 0x102218
+#define BG 0x111315
+#define SURFACE 0x202327
+#define SECONDARY 0x30353b
+#define TEXT 0xf5f6f7
+#define MUTED 0xb0b6bc
+#define ACCENT 0xb7e6d1
+#define ON_ACCENT 0x11251e
+#define PRESSED 0x42494f
 
-enum view { HOME, LOGIN, SETTINGS, LOCKED, TRACKS, SOURCES, PLAYLISTS, TUNING, LOCAL, LOGOUT, BOOT_CHOICE, BLUETOOTH, AUX, WIFI, WIFI_PASSWORD, BOOT_WAIT, EQUALIZER, BLUETOOTH_NAME, ONLINE };
+#include "panel_nav.h"
+#include "panel_auth.h"
+static panel_nav navigation;
+static enum view scroll_owner;
+static lv_obj_t *scroll_list;
+static char playing_playlist[NAV_ID_SIZE];
+static enum view bt_manage_return = SETTINGS;
 static int exit_status;
 static bool managed;
 static bool choose_only;
@@ -41,7 +49,7 @@ static enum view active_audio_view = HOME;
 static uint64_t boot_deadline;
 static lv_obj_t *boot_countdown;
 enum { BOOT_CHOICE_SECONDS = 5, EXIT_BOOT_NEW = 43 };
-static void audio_enter(enum view target);
+static bool audio_enter(enum view target);
 static bool audio_select_digital(void);
 static bool stop_online_now(unsigned wait_ms);
 static void wifi_enter(void);
@@ -49,14 +57,10 @@ static int brightness_before = -1;
 static int volume = -1;
 static int brightness = -1;
 static const char *control_error;
-static lv_obj_t *tuning_values[2];
-static lv_obj_t *tuning_message;
 static int login_return = PLAYLISTS;
 static char requested_playlist[512];
 static uint64_t playlist_deadline;
 static lv_obj_t *playlist_status;
-static lv_obj_t *playlist_list;
-static int32_t playlist_scroll_y;
 static const char network_provider[] = "netease";
 static const char *network_error;
 static uint64_t pending_event_id, pending_event_deadline;
@@ -173,6 +177,9 @@ static lv_obj_t *label(lv_obj_t *parent, const char *text, int x, int y,
     lv_obj_set_width(object, width);
     lv_obj_set_style_text_font(object, font, 0);
     lv_obj_set_style_text_color(object, color(ink), 0);
+    /* DOT needs an explicit single-line height: content-sized labels wrap
+     * long track names and can overlap the next line of a compact card. */
+    lv_obj_set_height(object, font->line_height);
     lv_label_set_long_mode(object, LV_LABEL_LONG_DOT);
     return object;
 }
@@ -183,10 +190,10 @@ static lv_obj_t *card(lv_obj_t *parent, int x, int y, int width, int height)
     lv_obj_remove_style_all(object);
     lv_obj_set_pos(object, x, y);
     lv_obj_set_size(object, width, height);
-    lv_obj_set_style_radius(object, 22, 0);
+    lv_obj_set_style_radius(object, 24, 0);
     lv_obj_set_style_bg_color(object, color(SURFACE), 0);
     lv_obj_set_style_bg_opa(object, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(object, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(object, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     return object;
 }
 
@@ -195,7 +202,11 @@ static void audio_transport(lv_event_t *event);
 static int audio_volume_step(int delta);
 static int audio_get_volume(void);
 static void select_network_provider(const char *provider);
-static bool pause_bluetooth_for_other_audio(void);
+static bool prepare_source(panel_source_target target);
+static bool playback_active_source(enum view target);
+static void remember_scroll(void);
+static void restore_scroll(lv_obj_t *list,enum view owner);
+static void dock(lv_obj_t *screen, enum panel_tab active);
 
 static void unlock(lv_event_t *event)
 {
@@ -213,29 +224,40 @@ static void lock_screen(lv_event_t *event)
     render();
 }
 
-static void change_idle(lv_event_t *event)
+
+static void go(enum view target)
 {
-    (void)event;
-    unsigned next = idle_seconds == PANEL_IDLE_DEFAULT ? 60 : idle_seconds == 60 ? 120 :
-                    idle_seconds == 120 ? 0 : PANEL_IDLE_DEFAULT;
-    idle_save_failed = managed && !getenv("PANEL_PREVIEW_TOUCH_FD") && !panel_idle_timeout_save(next);
-    if (!idle_save_failed) idle_seconds = next;
+    enum view previous = page;
+    if (target == LOCAL && previous != LOCAL && navigation.library != LOCAL && !local_active())
+        local_scan();
+    if (target == BT_MANAGE && previous != BLUETOOTH_NAME)
+        bt_manage_return = previous == BLUETOOTH ? BLUETOOTH : SETTINGS;
+    if (target == SETTINGS) idle_save_failed = false;
+    if (target == TUNING) {
+        control_error = NULL;
+        volume = audio_get_volume();
+    }
+    if (target == DISPLAY) { control_error = NULL; brightness = panel_brightness(); }
+    page = target;
+    panel_nav_visit(&navigation, target);
+    if (target == WIFI) wifi_enter();
     render();
 }
 
 static void navigate(lv_event_t *event)
 {
-    enum view target = (enum view)(intptr_t)lv_event_get_user_data(event);
-    page = target;
-    if (page == SETTINGS) idle_save_failed = false;
-    if (page == TUNING) {
-        control_error = NULL;
-        volume = audio_get_volume();
-        brightness = panel_brightness();
-    }
-    if (page == LOCAL) local_scan();
-    if (page == WIFI) wifi_enter();
-    if (page == BLUETOOTH || page == AUX) { active_audio_view = page; audio_enter(page); }
+    go((enum view)(intptr_t)lv_event_get_user_data(event));
+}
+
+static void tab_click(lv_event_t *event)
+{
+    go(panel_nav_tab(&navigation, (enum panel_tab)(intptr_t)lv_event_get_user_data(event)));
+}
+
+static void rescan_local(lv_event_t *event)
+{
+    (void)event;
+    local_scan();
     render();
 }
 
@@ -257,6 +279,15 @@ static void action(lv_event_t *event)
         audio_transport(event);
         return;
     }
+    if (!strcmp(name, "login")) {
+        const cJSON *snapshot = network_state();
+        const char *status = field(snapshot,"status","");
+        const cJSON *cap = cJSON_GetObjectItemCaseSensitive(snapshot,"capabilities");
+        if (!panel_auth_can_scan(status,cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap,"login"))) &&
+            !(page == LOGIN && panel_auth_qr_active(status))) {
+            render(); return;
+        }
+    }
     if (!emit(name, "")) { render(); return; }
     if (strcmp(name, "login") == 0 && page != LOGIN) {
         login_return = page;
@@ -273,8 +304,9 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, int x, int y,
     lv_obj_set_pos(object, x, y);
     lv_obj_set_size(object, width, height);
     lv_obj_set_style_bg_color(object, color(accent ? ACCENT : SECONDARY), 0);
-    lv_obj_set_style_radius(object, 20, 0);
-    lv_obj_set_style_bg_color(object, color(accent ? 0xa5dba9 : 0x394b3e), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(object, 18, 0);
+    lv_obj_set_style_bg_color(object, color(accent ? 0x9ecbb7 : PRESSED), LV_STATE_PRESSED);
+    lv_obj_set_style_opa(object, LV_OPA_50, LV_STATE_DISABLED);
     lv_obj_set_style_shadow_width(object, 0, 0);
     lv_obj_set_style_border_width(object, 0, 0);
     lv_obj_set_style_pad_all(object, 0, 0);
@@ -293,8 +325,32 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, int x, int y,
 
 static void heading(lv_obj_t *screen, const char *title, enum view back)
 {
-    button(screen, LV_SYMBOL_LEFT, 24, 21, 60, 58, false, navigate, (void *)(intptr_t)back);
-    label(screen, title, 104, 29, 352, font_title, TEXT);
+    button(screen, LV_SYMBOL_LEFT, 24, 20, 60, 58, false, navigate, (void *)(intptr_t)back);
+    label(screen, title, 100, 28, 356, font_title, TEXT);
+}
+
+/* The four source cards and the three primary links use independent,
+ * large touch targets; labels are never separate touch handlers. */
+static void icon_tile(lv_obj_t *screen, const char *symbol, const char *title,
+                      const char *detail, int x, int y, int w, int h,
+                      bool active, lv_event_cb_t event, void *data)
+{
+    lv_obj_t *object = card(screen, x, y, w, h);
+    lv_obj_add_flag(object, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(object, color(PRESSED), LV_STATE_PRESSED);
+    if (active) {
+        lv_obj_set_style_border_width(object, 2, 0);
+        lv_obj_set_style_border_color(object, color(ACCENT), 0);
+    }
+    lv_obj_t *badge = card(object, 16, 15, 44, 44);
+    lv_obj_set_style_radius(badge, 15, 0);
+    lv_obj_set_style_bg_color(badge, color(SECONDARY), 0);
+    lv_obj_t *icon = label(badge, symbol, 0, 0, 44, &lv_font_montserrat_20, ACCENT);
+    lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(icon);
+    label(object, title, 16, 68, w - 32, font_body, TEXT);
+    label(object, detail, 16, 104, w - 32, font_small, active ? ACCENT : MUTED);
+    lv_obj_add_event_cb(object, event, LV_EVENT_CLICKED, data);
 }
 
 static lv_obj_t *list_area(lv_obj_t *screen, int y)
@@ -302,7 +358,7 @@ static lv_obj_t *list_area(lv_obj_t *screen, int y)
     lv_obj_t *list = lv_obj_create(screen);
     lv_obj_remove_style_all(list);
     lv_obj_set_pos(list, 24, y);
-    lv_obj_set_size(list, 432, 456 - y);
+    lv_obj_set_size(list,432,((panel_nav_is_library(page) && page!=LOGIN) || page==SETTINGS ? 404 : 456)-y);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_ACTIVE);
     lv_obj_set_style_bg_color(list, color(MUTED), LV_PART_SCROLLBAR);
@@ -315,11 +371,11 @@ static lv_obj_t *list_area(lv_obj_t *screen, int y)
 static lv_obj_t *list_row(lv_obj_t *list, const char *title, const char *detail, int index,
                           lv_event_cb_t event, void *data)
 {
-    lv_obj_t *row = card(list, 0, index * 84, 432, 74);
-    label(row, title, 20, *detail ? 9 : 20, event ? 354 : 392, font_body, TEXT);
-    if (*detail) label(row, detail, 20, 42, event ? 354 : 392, font_small, MUTED);
+    lv_obj_t *row = card(list, 0, index * 76, 432, 68);
+    label(row, title, 20, *detail ? 5 : 17, event ? 354 : 392, font_body, TEXT);
+    if (*detail) label(row, detail, 20, 37, event ? 354 : 392, font_small, MUTED);
     if (event) {
-        label(row, LV_SYMBOL_RIGHT, 389, 27, 24, &lv_font_montserrat_20, MUTED);
+        label(row, LV_SYMBOL_RIGHT, 389, 24, 24, &lv_font_montserrat_20, MUTED);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_bg_color(row, color(SECONDARY), LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, event, LV_EVENT_CLICKED, data);
@@ -360,8 +416,8 @@ static uint64_t state_file_ack(void)
  * player, so these source changes briefly wait for that real acknowledgement. */
 static bool stop_online_now(unsigned wait_ms)
 {
-    if (!network_playback_running() && active_audio_view != ONLINE) return true;
     if (pending_event_id) { network_error = "正在等待网易云服务响应"; return false; }
+    if (!network_playback_running() && active_audio_view != ONLINE) return true;
     if (!emit("stop", "")) return false;
     uint64_t wanted = pending_event_id;
     uint64_t until = milliseconds() + wait_ms;
@@ -382,10 +438,16 @@ static void reconcile_online_playback(void)
 static void select_network_provider(const char *provider)
 {
     if (strcmp(provider, network_provider)) return;
+    if (network_state()) {
+        page = PLAYLISTS;
+        panel_nav_visit(&navigation,page);
+        return;
+    }
     if (pending_event_id) { network_error = "正在等待网易云服务响应"; return; }
     requested_playlist[0] = 0;
     if (!emit("provider", network_provider)) return;
     page = PLAYLISTS;
+    panel_nav_visit(&navigation,page);
 }
 
 static void choose_provider(lv_event_t *event)
@@ -394,24 +456,66 @@ static void choose_provider(lv_event_t *event)
     render();
 }
 
-static bool pause_bluetooth_for_other_audio(void)
+static bool source_stop_network(void)
 {
-    if (bt_transport_pending()) { network_error = "请等待蓝牙操作完成"; return false; }
+    if (!stop_online_now(2000)) return false;
+    if (active_audio_view == ONLINE) active_audio_view = HOME;
+    return true;
+}
+
+static void source_stop_local(void)
+{
+    local_stop();
+    if (active_audio_view == LOCAL) active_audio_view = HOME;
+}
+
+static bool source_gate_bluetooth(bool enabled)
+{
+    if (bt_job != BT_JOB_NONE) {
+        panel_audio_bt_async_cancel();
+        bt_job = BT_JOB_NONE;
+    }
+    if (bt_transport_pending()) bt_complete(NULL);
+    if (!panel_audio_bt_power(enabled)) return false;
     audio_refresh_bt();
-    if (!bt_known) {
-        if (active_audio_view != BLUETOOTH) return true;
-        network_error = "无法确认蓝牙已停止，请先断开蓝牙";
-        return false;
+    if (!enabled && active_audio_view == BLUETOOTH) active_audio_view = HOME;
+    return true;
+}
+
+static bool source_select_output(bool aux)
+{
+    if (!aux) {
+        if (source_known && selected_source == PANEL_AUDIO_DIGITAL) return true;
+        return audio_select_digital();
     }
-    if (!bt_state.connected) return true;
-    if (!bt_is_playing() && (!strcmp(bt_state.status, "paused") || !strcmp(bt_state.status, "stopped"))) return true;
-    if ((*bt_state.player || bt_state.control_connected) && panel_audio_bt_command("Pause")) {
-        audio_refresh_bt();
-        if (!bt_state.connected || !strcmp(bt_state.status, "paused") ||
-            !strcmp(bt_state.status, "stopped")) return true;
+    source_known = audio_ensure_initialized() &&
+        panel_audio_select(PANEL_AUDIO_AUX);
+    if (source_known) selected_source = PANEL_AUDIO_AUX;
+    return source_known;
+}
+
+static bool prepare_source(panel_source_target target)
+{
+    const panel_source_ops ops = {
+        source_stop_network, source_stop_local, source_gate_bluetooth, source_select_output
+    };
+    panel_source_result result = panel_source_prepare(target, &ops);
+    if (result == PANEL_SOURCE_READY) {
+        control_error = audio_message = network_error = NULL;
+        return true;
     }
-    network_error = "请先暂停手机蓝牙音乐或断开连接";
+    if (result == PANEL_SOURCE_BT_FAILED)
+        audio_message = target == PANEL_SOURCE_BLUETOOTH ? "蓝牙启动失败，请重试" : "无法关闭蓝牙音源，请重试";
+    else if (result == PANEL_SOURCE_STOP_FAILED)
+        audio_message = "等待当前音源停止，请重试";
+    else audio_message = "音源切换失败，请重试";
+    network_error = audio_message;
     return false;
+}
+
+static bool playback_active_source(enum view target)
+{
+    return active_audio_view == target && source_known;
 }
 
 /* One playback presentation and control path shared by home and lock screen.
@@ -464,7 +568,7 @@ static playback_view playback_now(void)
         info.title = *bt_state.title ? bt_state.title : "蓝牙音乐";
         info.detail = *bt_state.artist ? bt_state.artist :
             bt_known && bt_state.connected ? (*bt_state.device ? bt_state.device : "已连接") : "未连接";
-        info.controls = source_known && bt_known && bt_state.connected && bt_state.paired;
+        info.controls = source_known && bt_known && bt_state.powered && bt_state.connected && bt_state.paired;
         info.playing = info.controls && bt_is_playing();
         if (!source_known) info.detail = "音源未启用";
         else if (audio_message) info.detail = audio_message;
@@ -524,18 +628,6 @@ static void lock_volume(lv_event_t *event)
     render();
 }
 
-static void lock_volume_buttons(lv_obj_t *parent, int y)
-{
-    char middle[40];
-    int v=audio_get_volume();
-    if (panel_audio_muted()==1) snprintf(middle,sizeof(middle),"取消静音");
-    else if (v>=0) snprintf(middle,sizeof(middle),"静音 · %d%%",v);
-    else snprintf(middle,sizeof(middle),"静音");
-    button(parent,"−",20,y,94,58,false,lock_volume,(void *)(intptr_t)-1);
-    button(parent,middle,128,y,176,58,false,audio_mute_click,NULL);
-    button(parent,"+",318,y,94,58,false,lock_volume,(void *)(intptr_t)1);
-}
-
 static void playback_buttons(lv_obj_t *parent, int y, const playback_view *info)
 {
     if (info->controls) {
@@ -564,7 +656,10 @@ static void choose_playlist(lv_event_t *event)
     const char *identifier = lv_event_get_user_data(event);
     const cJSON *selected = cJSON_GetObjectItemCaseSensitive(network_state(), "selected_playlist");
     if (strcmp(identifier, field(selected, "id", "")) == 0) {
+        remember_scroll();
+        panel_nav_select(&navigation,identifier);
         page = TRACKS;
+        panel_nav_visit(&navigation,TRACKS);
         render();
         return;
     }
@@ -577,7 +672,9 @@ static void choose_playlist(lv_event_t *event)
 static void retry_network(lv_event_t *event)
 {
     (void)event;
-    select_network_provider(network_provider);
+    if(emit("provider",network_provider)) {
+        page=PLAYLISTS; panel_nav_visit(&navigation,page);
+    }
     render();
 }
 
@@ -589,15 +686,12 @@ static void choose_track(lv_event_t *event)
         render();
         return;
     }
-    if (!pause_bluetooth_for_other_audio()) { render(); return; }
-    local_stop();
-    if (!audio_select_digital()) {
-        network_error = audio_message ? audio_message : "音源切换失败";
-        render();
-        return;
-    }
+    if (!prepare_source(PANEL_SOURCE_NETWORK)) { render(); return; }
     if (!emit("play", identifier)) { render(); return; }
     active_audio_view = ONLINE;
+    const cJSON *selected=cJSON_GetObjectItemCaseSensitive(network_state(),"selected_playlist");
+    snprintf(playing_playlist,sizeof(playing_playlist),"%s",field(selected,"id",""));
+    panel_nav_visit(&navigation,TRACKS);
     page = HOME;
     render();
 }
@@ -617,8 +711,8 @@ static void tracks(lv_obj_t *screen)
     const char *message = network_error ? network_error : summary;
     if (!network_error && playback && !strcmp(playback_status, "error"))
         message = field(playback, "message", "无法播放");
-    label(screen, message, 24, 99, 432, font_small, MUTED);
-    lv_obj_t *list = list_area(screen, 140);
+    label(screen, message, 24, 83, 432, font_small, MUTED);
+    lv_obj_t *list = list_area(screen, 116);
     for (int index = 0; index < count; ++index) {
         const cJSON *item = cJSON_GetArrayItem(items, index);
         const char *identifier = field(item, "id", "");
@@ -631,15 +725,22 @@ static void tracks(lv_obj_t *screen)
             if (title) lv_obj_set_style_text_color(title, color(ACCENT), 0);
         }
     }
+    restore_scroll(list,TRACKS);
+    dock(screen,TAB_LIBRARY);
 }
 
-static void remember_playlist_scroll(void)
+static void remember_scroll(void)
 {
-    if (playlist_list) {
-        playlist_scroll_y = lv_obj_get_scroll_y(playlist_list);
-        if (playlist_scroll_y < 0) playlist_scroll_y = 0;
-        playlist_list = NULL;
-    }
+    if (!scroll_list) return;
+    panel_nav_save_scroll(&navigation,scroll_owner,lv_obj_get_scroll_y(scroll_list));
+    scroll_list=NULL;
+}
+
+static void restore_scroll(lv_obj_t *list, enum view owner)
+{
+    scroll_list=list; scroll_owner=owner;
+    lv_obj_update_layout(list);
+    lv_obj_scroll_to_y(list,panel_nav_scroll_y(&navigation,owner),LV_ANIM_OFF);
 }
 
 static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
@@ -647,17 +748,17 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
     const char *id = field(item, "id", "");
     bool daily = !strcmp(id, "daily-recommendation") ||
                  !strcmp(field(item, "kind", ""), "daily-recommendation");
-    lv_obj_t *row = card(list, 0, index * 100, 432, 92);
+    lv_obj_t *row = card(list, 0, index * 76, 432, 68);
     if (daily) {
         lv_obj_set_style_bg_color(row, color(SECONDARY), 0);
         lv_obj_set_style_border_width(row, 1, 0);
         lv_obj_set_style_border_color(row, color(ACCENT), 0);
     }
-    lv_obj_t *cover = card(row, 8, 8, 76, 76);
+    lv_obj_t *cover = card(row, 9, 9, 50, 50);
     lv_obj_set_style_radius(cover, 14, 0);
     lv_obj_set_style_bg_color(cover, color(daily ? BG : SECONDARY), 0);
     lv_obj_set_style_clip_corner(cover, true, 0);
-    lv_obj_t *placeholder = label(cover, LV_SYMBOL_AUDIO, 0, 0, 76, &lv_font_montserrat_20, ACCENT);
+    lv_obj_t *placeholder = label(cover, LV_SYMBOL_AUDIO, 0, 0, 50, &lv_font_montserrat_20, ACCENT);
     lv_obj_set_style_text_align(placeholder, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(placeholder);
     bool has_cover = false;
@@ -672,8 +773,8 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
             lv_obj_t *image = lv_image_create(cover);
             lv_image_set_src(image, src);
             if (lv_image_get_src(image)) {
-                int width = w >= h ? 76 : (76 * w + h / 2) / h;
-                int height = h >= w ? 76 : (76 * h + w / 2) / w;
+                int width = w >= h ? 50 : (50 * w + h / 2) / h;
+                int height = h >= w ? 50 : (50 * h + w / 2) / w;
                 lv_obj_set_size(image, width, height);
                 lv_image_set_inner_align(image, LV_IMAGE_ALIGN_STRETCH);
                 lv_obj_center(image);
@@ -682,8 +783,8 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
             } else lv_obj_delete(image);
         }
     }
-    lv_obj_t *title = label(row, field(item, "name", "歌单"), 96, 7, 292, font_body, TEXT);
-    lv_obj_set_height(title, 52); /* allow two lines; longer names get an ellipsis */
+    lv_obj_t *title = label(row, field(item, "name", "歌单"), 72, 4, 326, font_body, TEXT);
+    lv_obj_set_height(title, 31); /* allow two lines; longer names get an ellipsis */
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(item, "count");
     char detail[96];
@@ -692,15 +793,22 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
         snprintf(detail, sizeof(detail), "%s · %d 首%s", tag, size->valueint,
                  has_cover ? "" : " · 暂无封面");
     else snprintf(detail, sizeof(detail), "%s%s", tag, has_cover ? "" : " · 暂无封面");
-    label(row, detail, 96, 65, 292, font_small, daily ? ACCENT : MUTED);
+    label(row, detail, 72, 38, 326, font_small, daily ? ACCENT : MUTED);
     if (*id) {
-        label(row, LV_SYMBOL_RIGHT, 400, 36, 24, &lv_font_montserrat_20, MUTED);
+        label(row, LV_SYMBOL_RIGHT, 400, 24, 24, &lv_font_montserrat_20, MUTED);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_bg_color(row, color(daily ? 0x394b3e : SECONDARY), LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, choose_playlist, LV_EVENT_CLICKED, (void *)id);
         /* Let the whole card be one touch target and preserve scrolling. */
         lv_obj_remove_flag(cover, LV_OBJ_FLAG_CLICKABLE);
     }
+}
+
+static void resume_login(lv_event_t *event)
+{
+    (void)event;
+    if (!panel_auth_qr_active(field(network_state(),"status",""))) return;
+    login_return=PLAYLISTS; go(LOGIN);
 }
 
 static void playlists(lv_obj_t *screen)
@@ -712,42 +820,41 @@ static void playlists(lv_obj_t *screen)
     if (!signed_in) {
         const char *message = network_error ? network_error :
             !snapshot ? (music_service_stale && !pending_event_id ? "网易云服务未连接，请重试" : "正在连接网易云服务…") :
-            field(snapshot, "message", "登录后查看你的歌单");
+            !strcmp(status,"restoring") ? "正在恢复登录状态，请稍候…" :
+            field(snapshot, "message", "正在检查登录状态，请稍候");
         lv_obj_t *text = label(screen, message, 24, 128, 432, font_body, MUTED);
+        lv_obj_set_height(text, LV_SIZE_CONTENT);
         lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
         const cJSON *capabilities = cJSON_GetObjectItemCaseSensitive(snapshot, "capabilities");
-        if (snapshot &&
-            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities, "login")) &&
-            strcmp(status, "disconnected") && strcmp(status, "unauthorized"))
+        if (snapshot && panel_auth_can_scan(status,cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities,"login"))))
             button(screen, "扫码登录", 24, 224, 432, 64, true, action, "login");
+        else if (snapshot && panel_auth_qr_active(status))
+            button(screen, "继续扫码", 24, 224, 432, 64, true, resume_login, NULL);
+        else if (!strcmp(status,"restoring"))
+            button(screen, "重新验证", 24, 224, 432, 64, false, retry_network, NULL);
         else button(screen, "重新连接", 24, 224, 432, 64, true, retry_network, NULL);
+        dock(screen,TAB_LIBRARY);
         return;
     }
     char account[256];
     snprintf(account, sizeof(account), "%s · 轻触歌单", field(snapshot, "nickname", "已登录"));
     const char *caption = network_error ? network_error : *requested_playlist ? "正在加载曲目…" : account;
-    playlist_status = label(screen, caption, 24, 100, 432, font_small, MUTED);
-    lv_obj_t *list = list_area(screen, 139);
-    playlist_list = list;
+    playlist_status = label(screen, caption, 24, 83, 432, font_small, MUTED);
+    lv_obj_t *list = list_area(screen, 116);
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(snapshot, "playlists");
     int count = cJSON_GetArraySize(items);
     if (!count) label(list, field(snapshot, "message", "暂无歌单"), 0, 20, 432, font_body, MUTED);
     for (int index = 0; index < count; ++index)
         playlist_card(list, cJSON_GetArrayItem(items, index), index);
-    lv_obj_update_layout(list);
-    lv_obj_scroll_to_y(list, playlist_scroll_y, LV_ANIM_OFF);
+    restore_scroll(list, PLAYLISTS);
+    dock(screen,TAB_LIBRARY);
 }
 
 static void choose_local(lv_event_t *event)
 {
-    if (!pause_bluetooth_for_other_audio()) { audio_message = network_error; render(); return; }
-    if (!stop_online_now(2000)) {
-        audio_message = network_error ? network_error : "正在停止在线播放，请重试";
-        render();
-        return;
-    }
-    if (!audio_select_digital()) { render(); return; }
+    if (!prepare_source(PANEL_SOURCE_LOCAL)) { render(); return; }
     active_audio_view = LOCAL;
+    panel_nav_visit(&navigation,LOCAL);
     local_play((int)(intptr_t)lv_event_get_user_data(event));
     page = HOME;
     render();
@@ -760,70 +867,311 @@ static void local_library(lv_obj_t *screen)
     if (!count) {
         label(screen, "未找到可播放的音频", 24, 132, 432, font_body, TEXT);
         label(screen, "插入含有音乐的 TF 卡后重试", 24, 178, 432, font_small, MUTED);
-        button(screen, "重新扫描", 24, 236, 432, 64, false, navigate, (void *)(intptr_t)LOCAL);
+        button(screen, "重新扫描", 24, 236, 432, 64, false, rescan_local, NULL);
+        dock(screen,TAB_LIBRARY);
         return;
     }
     if (audio_message) label(screen, audio_message, 24, 102, 432, font_small, MUTED);
     lv_obj_t *list = list_area(screen, audio_message ? 138 : 110);
-    for (int index = 0; index < count; ++index)
-        list_row(list, local_title(index), "", index, choose_local, (void *)(intptr_t)index);
+    for (int index = 0; index < count; ++index) {
+        lv_obj_t *row=list_row(list, local_title(index), "", index, choose_local, (void *)(intptr_t)index);
+        if (active_audio_view==LOCAL && index==local_index()) {
+            lv_obj_set_style_bg_color(row,color(SECONDARY),0);
+            lv_obj_t *title=lv_obj_get_child(row,0);
+            if(title) lv_obj_set_style_text_color(title,color(ACCENT),0);
+        }
+    }
+    restore_scroll(list,LOCAL);
+    dock(screen,TAB_LIBRARY);
+}
+
+static void dock(lv_obj_t *screen, enum panel_tab active)
+{
+    static const char *names[] = {"播放","曲库","音频","设置"};
+    static const char *icons[] = {LV_SYMBOL_AUDIO,LV_SYMBOL_LIST,LV_SYMBOL_VOLUME_MID,LV_SYMBOL_SETTINGS};
+    lv_obj_t *bar=card(screen,0,410,480,70);
+    lv_obj_set_style_radius(bar,0,0);
+    for (int i=0;i<4;i++) {
+        lv_obj_t *item=card(bar,8+i*118,4,110,62);
+        lv_obj_add_flag(item,LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(item,14,0);
+        lv_obj_set_style_bg_color(item,color(i==(int)active?SECONDARY:SURFACE),0);
+        lv_obj_set_style_bg_color(item,color(PRESSED),LV_STATE_PRESSED);
+        lv_obj_t *icon=label(item,icons[i],0,6,110,&lv_font_montserrat_20,i==(int)active?ACCENT:MUTED);
+        lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0);
+        lv_obj_t *caption=label(item,names[i],0,30,110,font_small,i==(int)active?ACCENT:TEXT);
+        lv_obj_set_style_text_align(caption,LV_TEXT_ALIGN_CENTER,0);
+        lv_obj_add_event_cb(item,tab_click,LV_EVENT_CLICKED,(void *)(intptr_t)i);
+    }
 }
 
 static void sources(lv_obj_t *screen)
 {
-    heading(screen, "音源", HOME);
-    if (network_error) label(screen, network_error, 24, 92, 432, font_small, MUTED);
-    lv_obj_t *list = list_area(screen, network_error ? 126 : 111);
-    list_row(list, "网易云音乐", "扫码登录 · 在线播放", 0, choose_provider, "netease");
-    list_row(list, "TF 卡", "本地音乐", 1, navigate, (void *)(intptr_t)LOCAL);
-    list_row(list, "蓝牙", "手机连接播放", 2, navigate, (void *)(intptr_t)BLUETOOTH);
-    list_row(list, "AUX", "外部音频输入", 3, navigate, (void *)(intptr_t)AUX);
+    label(screen,"曲库与音源",24,23,432,font_title,TEXT);
+    label(screen,network_error ? network_error : "选择音源，浏览不会中断播放",24,64,432,font_small,MUTED);
+    icon_tile(screen,LV_SYMBOL_AUDIO,"网易云音乐",playback_active_source(ONLINE)?"正在使用":"在线音乐",
+              24,100,208,142,playback_active_source(ONLINE),choose_provider,"netease");
+    icon_tile(screen,LV_SYMBOL_SD_CARD,"TF 卡",playback_active_source(LOCAL)?"正在使用":"本地音乐",
+              248,100,208,142,playback_active_source(LOCAL),navigate,(void *)(intptr_t)LOCAL);
+    icon_tile(screen,LV_SYMBOL_BLUETOOTH,"蓝牙",playback_active_source(BLUETOOTH)?"正在使用":"手机音乐",
+              24,254,208,142,playback_active_source(BLUETOOTH),navigate,(void *)(intptr_t)BLUETOOTH);
+    icon_tile(screen,LV_SYMBOL_USB,"AUX",playback_active_source(AUX)?"正在使用":"外部输入",
+              248,254,208,142,playback_active_source(AUX),navigate,(void *)(intptr_t)AUX);
+    dock(screen,TAB_LIBRARY);
 }
 
-static void tile(lv_obj_t *screen, const char *symbol, const char *text, int x, enum view view)
+static const char *current_source_name(void)
 {
-    lv_obj_t *object = card(screen, x, 361, 208, 86);
-    lv_obj_add_flag(object, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(object, color(SECONDARY), LV_STATE_PRESSED);
-    label(object, symbol, 20, 31, 24, &lv_font_montserrat_20, ACCENT);
-    label(object, text, 59, 26, 134, font_body, TEXT);
-    lv_obj_add_event_cb(object, navigate, LV_EVENT_CLICKED, (void *)(intptr_t)view);
+    switch(active_audio_view) {
+        case ONLINE: return "网易云音乐";
+        case LOCAL: return "TF 卡";
+        case BLUETOOTH: return "蓝牙";
+        case AUX: return "AUX";
+        default: return "未选择音源";
+    }
+}
+
+static const char *current_playlist_id(void)
+{
+    const cJSON *playback=cJSON_GetObjectItemCaseSensitive(network_state(),"playback");
+    const char *status=field(playback,"status","idle");
+    return strcmp(status,"idle") ? field(playback,"playlist_id",playing_playlist) : "";
+}
+
+static void open_current_list(lv_event_t *event)
+{
+    (void)event;
+    if (active_audio_view==LOCAL) { go(LOCAL); return; }
+    if (active_audio_view!=ONLINE) { go(SOURCES); return; }
+    const char *id=current_playlist_id();
+    const cJSON *selected=cJSON_GetObjectItemCaseSensitive(network_state(),"selected_playlist");
+    if (!*id) { go(PLAYLISTS); return; }
+    if (!strcmp(id,field(selected,"id",""))) {
+        panel_nav_select(&navigation,id);
+        go(TRACKS);
+        return;
+    }
+    /* The provider exposes playlist metadata, not a live playback queue.
+     * Return to the originating playlist through metadata selection only. */
+    if (!emit("playlist",id)) { render(); return; }
+    snprintf(requested_playlist,sizeof(requested_playlist),"%s",id);
+    playlist_deadline=milliseconds()+15000;
+    go(PLAYLISTS);
+}
+
+static bool render_cover_file(lv_obj_t *frame,const char *path)
+{
+    int w,h;
+    if(!playlist_cover_dimensions(path,&w,&h)) return false;
+    char src[sizeof(PLAYLIST_COVER_ROOT)+71];
+    snprintf(src,sizeof(src),"S:%s",path);
+    lv_image_header_t decoder_info;
+    if(lv_image_decoder_get_info(src,&decoder_info)!=LV_RESULT_OK ||
+       decoder_info.w!=(uint32_t)w || decoder_info.h!=(uint32_t)h) return false;
+    lv_obj_t *image=lv_image_create(frame);
+    lv_image_set_src(image,src);
+    if (!lv_image_get_src(image)) { lv_obj_delete(image); return false; }
+    lv_obj_set_size(image,w>=h?128:128*w/h,h>=w?128:128*h/w);
+    lv_image_set_inner_align(image,LV_IMAGE_ALIGN_STRETCH);
+    lv_obj_center(image);
+    return true;
+}
+
+/* Return the exact artwork kind, no synthetic album art. */
+static const char *player_cover(lv_obj_t *frame)
+{
+    if (active_audio_view!=ONLINE) return NULL;
+    const cJSON *snapshot=network_state();
+    const cJSON *playback=cJSON_GetObjectItemCaseSensitive(snapshot,"playback");
+    const char *track_id=field(playback,"track_id","");
+    if (*track_id && !strcmp(track_id,field(snapshot,"current_cover_track_id","")) &&
+        render_cover_file(frame,field(snapshot,"current_cover_file",""))) return "曲目封面";
+    const char *id=current_playlist_id();
+    const cJSON *items=cJSON_GetObjectItemCaseSensitive(snapshot,"playlists");
+    if (!*id) return NULL;
+    for (int i=0;i<cJSON_GetArraySize(items);i++) {
+        const cJSON *item=cJSON_GetArrayItem(items,i);
+        if (!strcmp(field(item,"id",""),id) && render_cover_file(frame,field(item,"cover_file","")))
+            return "歌单封面";
+    }
+    return NULL;
+}
+
+static lv_obj_t *progress_value, *progress_caption;
+static bool progress_seekable;
+
+static bool player_position(int *elapsed,int *duration)
+{
+    *elapsed=-1; *duration=-1;
+    if (active_audio_view==LOCAL) return local_progress(elapsed,duration);
+    if (active_audio_view==BLUETOOTH) {
+        if (bt_known && bt_state.position_known && bt_state.position_ms<=INT32_MAX)
+            *elapsed=(int)bt_state.position_ms;
+        if (bt_known && bt_state.duration_known && bt_state.duration_ms<=INT32_MAX)
+            *duration=(int)bt_state.duration_ms;
+    } else if (active_audio_view==ONLINE) {
+        const cJSON *playback=cJSON_GetObjectItemCaseSensitive(network_state(),"playback");
+        const cJSON *position=cJSON_GetObjectItemCaseSensitive(playback,"position_ms");
+        if(cJSON_IsNumber(position) && position->valuedouble>=0 && position->valuedouble<=INT32_MAX)
+            *elapsed=(int)position->valuedouble;
+        const cJSON *length=cJSON_GetObjectItemCaseSensitive(playback,"duration_ms");
+        if(cJSON_IsNumber(length) && length->valuedouble>0 && length->valuedouble<=INT32_MAX)
+            *duration=(int)length->valuedouble;
+    }
+    return *elapsed>=0 && *duration>0;
+}
+
+static void time_text(char *out,size_t size,int ms)
+{
+    if(ms<0) { snprintf(out,size,"--:--"); return; }
+    unsigned sec=(unsigned)ms/1000;
+    snprintf(out,size,"%u:%02u",sec/60,sec%60);
+}
+
+static bool progress_received;
+static void refresh_progress(void)
+{
+    if(page!=HOME || !progress_caption || !progress_value) return;
+    int pos,duration;
+    bool known=player_position(&pos,&duration);
+    char a[24],b[24],line[112];
+    time_text(a,sizeof(a),pos); time_text(b,sizeof(b),duration);
+    if (known) snprintf(line,sizeof(line),"%s / %s%s",a,b,progress_seekable?"":" · 只读");
+    else if (duration>0) snprintf(line,sizeof(line),"进度不可用 · 总时长 %s",b);
+    else snprintf(line,sizeof(line),"当前音源未提供播放进度");
+    lv_label_set_text(progress_caption,line);
+    if (progress_seekable) {
+        if (lv_obj_has_state(progress_value,LV_STATE_PRESSED)) return;
+        if(known) lv_obj_remove_state(progress_value,LV_STATE_DISABLED);
+        else lv_obj_add_state(progress_value,LV_STATE_DISABLED);
+        lv_slider_set_value(progress_value,known?(int32_t)((int64_t)pos*1000/duration):0,LV_ANIM_OFF);
+    } else lv_bar_set_value(progress_value,known?(int32_t)((int64_t)pos*1000/duration):0,LV_ANIM_OFF);
+    progress_received=known;
+}
+
+static void seek_local(lv_event_t *event)
+{
+    if(active_audio_view!=LOCAL || !progress_received) return;
+    int pos,duration;
+    if(!local_progress(&pos,&duration) || duration<=0) return;
+    int value=lv_slider_get_value(lv_event_get_target(event));
+    if(!local_seek((int)((int64_t)duration*value/1000))) control_error="当前无法定位";
+    refresh_progress();
+}
+
+static void repeat_local(lv_event_t *event)
+{
+    (void)event;
+    if(active_audio_view!=LOCAL) return;
+    enum local_repeat_mode mode=local_repeat();
+    local_repeat_set(mode==LOCAL_REPEAT_OFF?LOCAL_REPEAT_ALL:
+                     mode==LOCAL_REPEAT_ALL?LOCAL_REPEAT_ONE:LOCAL_REPEAT_OFF);
+    render();
+}
+
+static void volume_slider_release(lv_event_t *event)
+{
+    int desired=(lv_slider_get_value(lv_event_get_target(event))*PANEL_AUDIO_VOLUME_MAX+50)/100;
+    if(!audio_ensure_initialized()) { control_error="音量不可用"; render(); return; }
+    int current=panel_audio_volume();
+    control_error=current>=0 && panel_audio_set_volume(desired-current)>=0?NULL:"音量设置失败";
+    volume=audio_get_volume();
+    render();
+}
+
+static lv_obj_t *source_volume_slider(lv_obj_t *parent,int x,int y,int width)
+{
+    int level=panel_audio_volume();
+    lv_obj_t *slider=lv_slider_create(parent);
+    lv_obj_set_pos(slider,x,y);
+    lv_obj_set_size(slider,width,10);
+    lv_obj_set_ext_click_area(slider,24);
+    lv_obj_set_style_bg_color(slider,color(SECONDARY),LV_PART_MAIN);
+    lv_obj_set_style_bg_color(slider,color(ACCENT),LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(slider,color(ACCENT),LV_PART_KNOB);
+    lv_obj_set_style_pad_all(slider,8,LV_PART_KNOB);
+    lv_slider_set_range(slider,0,100);
+    lv_slider_set_value(slider,level>=0?(level*100+PANEL_AUDIO_VOLUME_MAX/2)/PANEL_AUDIO_VOLUME_MAX:0,LV_ANIM_OFF);
+    if(level<0) lv_obj_add_state(slider,LV_STATE_DISABLED);
+    lv_obj_add_event_cb(slider,volume_slider_release,LV_EVENT_RELEASED,NULL);
+    return slider;
 }
 
 static void home(lv_obj_t *screen)
 {
-    label(screen, "音乐", 26, 30, 180, font_title, TEXT);
-    button(screen, "锁屏", 296, 21, 90, 58, false, lock_screen, NULL);
-    button(screen, LV_SYMBOL_SETTINGS, 398, 21, 58, 58, false, navigate, (void *)(intptr_t)SETTINGS);
+    playback_view info=playback_now();
+    label(screen,"播放",24,22,150,font_title,TEXT);
+    button(screen,active_audio_view==ONLINE||active_audio_view==LOCAL?"当前列表":"音源",
+           232,12,144,58,false,open_current_list,NULL);
+    button(screen,"锁屏",388,12,68,58,false,lock_screen,NULL);
 
-    playback_view info = playback_now();
-    lv_obj_t *player_card = card(screen, 24, 105, 432, 232);
-    if (info.controls || (info.aux && source_known)) {
-        label(player_card, info.title, 24, 30, 384, font_title, TEXT);
-        label(player_card, info.detail, 24, 82, 384, font_small, MUTED);
-        playback_buttons(player_card, 142, &info);
-    } else {
-        lv_obj_t *disc = card(player_card, 182, 32, 68, 68);
-        lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(disc, color(SECONDARY), 0);
-        lv_obj_t *note = label(disc, LV_SYMBOL_AUDIO, 0, 0, 30, &lv_font_montserrat_20, ACCENT);
-        lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(note);
-        lv_obj_t *title_label = label(player_card, info.title, 24, 122, 384, font_title, TEXT);
-        lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_t *subtitle = label(player_card, info.detail, 24, 177, 384, font_small, MUTED);
-        lv_obj_set_style_text_align(subtitle, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_t *cover=card(screen,24,80,132,132);
+    lv_obj_set_style_radius(cover,18,0); lv_obj_set_style_clip_corner(cover,true,0);
+    const char *cover_kind=player_cover(cover);
+    if(!cover_kind) {
+        lv_obj_t *icon=label(cover,active_audio_view==BLUETOOTH?LV_SYMBOL_BLUETOOTH:
+                            active_audio_view==LOCAL?LV_SYMBOL_SD_CARD:LV_SYMBOL_AUDIO,
+                            0,0,132,&lv_font_montserrat_20,ACCENT);
+        lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0); lv_obj_center(icon);
     }
-    tile(screen, LV_SYMBOL_LIST, "音源", 24, SOURCES);
-    tile(screen, LV_SYMBOL_VOLUME_MID, "音量", 248, TUNING);
+    label(screen,cover_kind?cover_kind:"暂无封面",24,216,132,font_small,MUTED);
+    label(screen,current_source_name(),174,81,282,font_small,ACCENT);
+    lv_obj_t *title=label(screen,info.title,174,108,282,font_title,TEXT);
+    lv_obj_set_height(title,76);
+    const char *detail=control_error?control_error:info.detail;
+    label(screen,detail,174,187,282,font_small,MUTED);
+    if(active_audio_view==LOCAL) {
+        enum local_repeat_mode mode=local_repeat();
+        button(screen,mode==LOCAL_REPEAT_ONE?"单曲":mode==LOCAL_REPEAT_ALL?"循环":"顺序",
+               352,216,104,58,false,repeat_local,NULL);
+    }
+    progress_caption=label(screen,"",174,216,active_audio_view==LOCAL?166:282,font_small,MUTED);
+    progress_seekable=active_audio_view==LOCAL;
+    progress_value=progress_seekable?lv_slider_create(screen):lv_bar_create(screen);
+    lv_obj_set_pos(progress_value,24,253);
+    lv_obj_set_size(progress_value,progress_seekable?304:432,8);
+    lv_obj_set_style_bg_color(progress_value,color(SECONDARY),LV_PART_MAIN);
+    lv_obj_set_style_bg_color(progress_value,color(ACCENT),LV_PART_INDICATOR);
+    if(progress_seekable) {
+        lv_obj_set_style_bg_color(progress_value,color(ACCENT),LV_PART_KNOB);
+        lv_obj_set_style_pad_all(progress_value,8,LV_PART_KNOB);
+        lv_obj_set_ext_click_area(progress_value,25);
+        lv_slider_set_range(progress_value,0,1000);
+        lv_obj_add_event_cb(progress_value,seek_local,LV_EVENT_RELEASED,NULL);
+    } else lv_bar_set_range(progress_value,0,1000);
+    refresh_progress();
+
+    if (info.controls) {
+        /* Same transport handlers as lock screen, on the full-width strip. */
+        lv_obj_t *transport=card(screen,24,278,432,66);
+        lv_obj_set_style_bg_opa(transport,LV_OPA_TRANSP,0);
+        playback_buttons(transport,0,&info);
+    } else if(info.aux && source_known) {
+        label(screen,"在外部设备控制播放",24,294,432,font_body,MUTED);
+    } else {
+        button(screen,"选择音源",24,281,432,61,true,navigate,(void *)(intptr_t)SOURCES);
+    }
+    int v=audio_get_volume();
+    char volume_text[32];
+    if(v>=0) snprintf(volume_text,sizeof(volume_text),"%d%%",v);
+    else snprintf(volume_text,sizeof(volume_text),"音量未知");
+    button(screen,panel_audio_muted()==1?LV_SYMBOL_MUTE:LV_SYMBOL_VOLUME_MID,
+           24,348,58,58,false,audio_mute_click,NULL);
+    source_volume_slider(screen,105,372,258);
+    label(screen,volume_text,376,365,80,font_small,MUTED);
+    dock(screen,TAB_PLAYER);
 }
 
 static void login(lv_obj_t *screen)
 {
     heading(screen, "扫码登录", login_return);
     const cJSON *snapshot = network_state();
-    const char *url = field(snapshot, "qr_url", "");
-    const char *image = field(snapshot, "qr_image", "");
+    const char *status=field(snapshot,"status","");
+    const cJSON *cap=cJSON_GetObjectItemCaseSensitive(snapshot,"capabilities");
+    bool active_qr=panel_auth_qr_active(status);
+    bool can_scan=panel_auth_can_scan(status,cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap,"login")));
+    const char *url = active_qr ? field(snapshot, "qr_url", "") : "";
+    const char *image = active_qr ? field(snapshot, "qr_image", "") : "";
     if (*url) {
         lv_obj_t *qr = lv_qrcode_create(screen);
         lv_qrcode_set_size(qr, 232);
@@ -839,107 +1187,176 @@ static void login(lv_obj_t *screen)
         lv_obj_set_pos(qr, 116, 101);
     } else {
         lv_obj_t *placeholder = card(screen, 112, 101, 256, 232);
-        lv_obj_t *waiting = label(placeholder, "正在获取二维码", 16, 98, 224, font_body, TEXT);
+        lv_obj_t *waiting = label(placeholder, (pending_event_id || active_qr) ? "正在获取二维码" : can_scan ? "请刷新二维码" : "正在验证登录状态", 16, 98, 224, font_body, TEXT);
         lv_obj_set_style_text_align(waiting, LV_TEXT_ALIGN_CENTER, 0);
     }
     lv_obj_t *message = label(screen,
                              network_error ? network_error : field(snapshot, "message", music_service_stale ? "网易云服务未连接" : "网易云设备端接入尚未授权"),
                              24, 352, 432, font_small, MUTED);
     lv_obj_set_style_text_align(message, LV_TEXT_ALIGN_CENTER, 0);
-    button(screen, "刷新二维码", 112, 406, 256, 54, true, action, "login");
+    lv_obj_set_height(message,44);
+    lv_label_set_long_mode(message, LV_LABEL_LONG_WRAP);
+    if (can_scan || active_qr) button(screen, "刷新二维码", 112, 402, 256, 58, true, action, "login");
+    else button(screen, "重新连接", 112, 402, 256, 58, false, retry_network, NULL);
 }
 
-static void update_tuning_labels(void)
+static void brightness_adjust(lv_event_t *event)
 {
-    const int values[] = {volume, brightness};
-    for (int index = 0; index < 2; ++index) {
-        char value[24];
-        if (values[index] < 0) snprintf(value, sizeof(value), "不可用");
-        else snprintf(value, sizeof(value), "%d%%", values[index]);
-        lv_label_set_text(tuning_values[index], value);
-    }
-    lv_label_set_text(tuning_message, control_error ? control_error : "");
-}
-
-static void adjust(lv_event_t *event)
-{
-    int which = (int)(intptr_t)lv_event_get_user_data(event);
-    if (which == 1 || which == -1) {
-        volume = audio_volume_step(which);
-        control_error = volume < 0 ? "音量调整失败" : NULL;
-    } else {
-        brightness = panel_set_brightness(which > 0 ? 10 : -10, &brightness_before);
-        control_error = brightness < 0 ? "亮度调整失败" : NULL;
-    }
-    update_tuning_labels();
+    int delta=(int)(intptr_t)lv_event_get_user_data(event);
+    brightness=panel_set_brightness(delta,&brightness_before);
+    control_error=brightness<0?"亮度调整失败":NULL;
+    render();
 }
 
 static void equalizer_adjust(lv_event_t *event)
 {
-    int which = (int)(intptr_t)lv_event_get_user_data(event);
-    bool treble = abs(which) == 2;
-    control_error = audio_ensure_initialized() && panel_audio_set_tone(treble, which > 0 ? 1 : -1)>=0
+    int which=(int)(intptr_t)lv_event_get_user_data(event);
+    bool treble=abs(which)==2;
+    control_error=audio_ensure_initialized() && panel_audio_set_tone(treble,which>0?1:-1)>=0
         ? NULL : "音效调整失败";
     render();
 }
+
+static void equalizer_preset(lv_event_t *event)
+{
+    int preset=(int)(intptr_t)lv_event_get_user_data(event);
+    int bass=preset==1?11:8, treble=preset==2?10:8;
+    bool ok=audio_ensure_initialized();
+    int current_bass=panel_audio_tone(false), current_treble=panel_audio_tone(true);
+    if(ok && current_bass>=0 && current_treble>=0) {
+        ok=panel_audio_set_tone(false,bass-current_bass)>=0;
+        if(ok) ok=panel_audio_set_tone(true,treble-current_treble)>=0;
+    } else ok=false;
+    control_error=ok?NULL:"音效档位调整失败";
+    render();
+}
+
 static void equalizer_page(lv_obj_t *screen)
 {
-    heading(screen, "音效", TUNING);
-    for (int i=0; i<2; ++i) {
-        lv_obj_t *row = card(screen,24,105+i*148,432,132);
-        label(row,i ? "高音" : "低音",20,14,220,font_body,TEXT);
+    heading(screen,"低音与高音",TUNING);
+    for(int i=0;i<2;++i) {
+        lv_obj_t *row=card(screen,24,90+i*114,432,106);
+        label(row,i?"高音":"低音",20,7,220,font_body,TEXT);
         int level=panel_audio_tone(i != 0);
         char value[32];
         if(level<0) snprintf(value,sizeof(value),"未初始化");
         else if(level==8) snprintf(value,sizeof(value),"中性");
         else snprintf(value,sizeof(value),"档位 %d",level);
-        lv_obj_t *text=label(row,value,110,68,212,font_body,ACCENT);
-        lv_obj_set_style_text_align(text,LV_TEXT_ALIGN_CENTER,0);
-        button(row,"−",20,60,80,58,false,equalizer_adjust,(void *)(intptr_t)-(i+1));
-        button(row,"+",332,60,80,58,false,equalizer_adjust,(void *)(intptr_t)(i+1));
+        lv_obj_t *caption=label(row,value,110,56,212,font_body,ACCENT);
+        lv_obj_set_style_text_align(caption,LV_TEXT_ALIGN_CENTER,0);
+        button(row,"−",20,39,80,58,false,equalizer_adjust,(void *)(intptr_t)-(i+1));
+        button(row,"+",332,39,80,58,false,equalizer_adjust,(void *)(intptr_t)(i+1));
     }
-    label(screen,control_error ? control_error : "",24,423,432,font_small,MUTED);
+    label(screen,control_error?control_error:"预设仅改变实际高低音档位",24,317,432,font_small,MUTED);
+    button(screen,"标准",24,344,136,58,false,equalizer_preset,NULL);
+    button(screen,"低音增强",172,344,136,58,false,equalizer_preset,(void *)(intptr_t)1);
+    button(screen,"清亮",320,344,136,58,false,equalizer_preset,(void *)(intptr_t)2);
+    dock(screen,TAB_AUDIO);
 }
 
 static void tuning(lv_obj_t *screen)
 {
-    heading(screen, "声音与显示", HOME);
-    lv_obj_t *row=card(screen,24,102,432,126);
-    label(row,active_audio_view==AUX ? "AUX 音量" : "功放音量",20,12,228,font_body,TEXT);
-    tuning_values[0]=label(row,"",252,12,160,font_title,ACCENT);
-    lv_obj_set_style_text_align(tuning_values[0], LV_TEXT_ALIGN_RIGHT, 0);
-    button(row,"−",20,54,94,58,false,adjust,(void *)(intptr_t)-1);
-    button(row,panel_audio_muted()==1 ? "取消静音" : "静音",128,54,176,58,false,audio_mute_click,NULL);
-    button(row,"+",318,54,94,58,false,adjust,(void *)(intptr_t)1);
-    row=card(screen,24,242,432,126);
-    label(row,"亮度",20,12,220,font_body,TEXT);
-    tuning_values[1]=label(row,"",252,12,160,font_title,ACCENT);
-    lv_obj_set_style_text_align(tuning_values[1], LV_TEXT_ALIGN_RIGHT, 0);
-    button(row,"−",20,54,94,58,false,adjust,(void *)(intptr_t)-2);
-    button(row,"+",318,54,94,58,false,adjust,(void *)(intptr_t)2);
-    button(screen,"音效",24,386,432,58,false,navigate,(void *)(intptr_t)EQUALIZER);
-    tuning_message=label(screen,"",24,451,432,font_small,MUTED);
-    update_tuning_labels();
+    label(screen,"音频设置",24,22,432,font_title,TEXT);
+    label(screen,"内部功放 · 实际输出",24,64,432,font_small,MUTED);
+    lv_obj_t *card1=card(screen,24,98,432,158);
+    label(card1,active_audio_view==AUX?"AUX 模拟音量":"功放音量",20,13,300,font_body,TEXT);
+    volume=audio_get_volume();
+    char value[24];
+    if (volume<0) snprintf(value,sizeof(value),"未知"); else snprintf(value,sizeof(value),"%d%%",volume);
+    lv_obj_t *caption=label(card1,value,318,12,94,font_body,ACCENT);
+    lv_obj_set_style_text_align(caption,LV_TEXT_ALIGN_RIGHT,0);
+    button(card1,"−",20,49,58,58,false,lock_volume,(void *)(intptr_t)-1);
+    source_volume_slider(card1,99,74,236);
+    button(card1,"+",354,49,58,58,false,lock_volume,(void *)(intptr_t)1);
+    label(card1,panel_audio_muted()==1?"当前静音":control_error?control_error:"松手后应用音量",20,122,390,font_small,MUTED);
+    button(screen,panel_audio_muted()==1?"解除静音":"静音",24,268,432,58,false,audio_mute_click,NULL);
+    button(screen,"低音与高音 · 音效",24,338,432,64,true,navigate,(void *)(intptr_t)EQUALIZER);
+    dock(screen,TAB_AUDIO);
+}
+
+static void set_timeout(lv_event_t *event)
+{
+    unsigned next=(unsigned)(intptr_t)lv_event_get_user_data(event);
+    idle_save_failed=managed && !getenv("PANEL_PREVIEW_TOUCH_FD") && !panel_idle_timeout_save(next);
+    if(!idle_save_failed) idle_seconds=next;
+    render();
+}
+
+static void timeout_page(lv_obj_t *screen)
+{
+    heading(screen,"自动锁屏",SETTINGS);
+    label(screen,idle_save_failed?"保存失败，请重试":"空闲时进入时钟锁屏",24,87,432,font_small,MUTED);
+    static const unsigned choices[]={30,60,120,0};
+    static const char *names[]={"30 秒","1 分钟","2 分钟","关闭"};
+    for(int i=0;i<4;i++)
+        button(screen,names[i],24+(i%2)*224,130+(i/2)*94,208,82,choices[i]==idle_seconds,
+               set_timeout,(void *)(intptr_t)choices[i]);
+    dock(screen,TAB_SYSTEM);
+}
+
+static void display_page(lv_obj_t *screen)
+{
+    heading(screen,"显示",SETTINGS);
+    lv_obj_t *row=card(screen,24,110,432,210);
+    label(row,"屏幕亮度",20,18,392,font_body,TEXT);
+    brightness=panel_brightness();
+    char value[24];
+    if(brightness<0) snprintf(value,sizeof(value),"未知"); else snprintf(value,sizeof(value),"%d%%",brightness);
+    lv_obj_t *caption=label(row,value,20,69,392,font_clock,ACCENT);
+    lv_obj_set_style_text_font(caption,font_title,0);
+    lv_obj_set_style_text_align(caption,LV_TEXT_ALIGN_CENTER,0);
+    button(row,"−",20,134,184,64,false,brightness_adjust,(void *)(intptr_t)-10);
+    button(row,"+",228,134,184,64,false,brightness_adjust,(void *)(intptr_t)10);
+    label(screen,control_error?control_error:"亮度调整使用设备实际读回",24,348,432,font_small,MUTED);
+    dock(screen,TAB_SYSTEM);
+}
+
+static void about_page(lv_obj_t *screen)
+{
+    heading(screen,"关于设备",SETTINGS);
+    lv_obj_t *info=card(screen,24,105,432,284);
+    label(info,"YZ61 V3.2",20,20,392,font_title,TEXT);
+    label(info,"型号 · 背景音乐控制面板",20,67,392,font_small,MUTED);
+    label(info,"君正 X1830 · MIPS32r2",20,107,392,font_body,TEXT);
+    label(info,"显示屏 480 × 480",20,155,392,font_body,TEXT);
+    label(info,"Linux 3.10.14",20,203,392,font_body,TEXT);
+    label(info,"本机替换界面",20,247,392,font_small,MUTED);
+    dock(screen,TAB_SYSTEM);
+}
+
+static void settings_row(lv_obj_t *list,const char *icon,const char *title,const char *detail,
+                         int index,enum view target)
+{
+    lv_obj_t *row=card(list,0,index*76,432,68);
+    lv_obj_t *badge=card(row,10,10,48,48);
+    lv_obj_set_style_bg_color(badge,color(SECONDARY),0);
+    lv_obj_set_style_radius(badge,14,0);
+    lv_obj_t *symbol=label(badge,icon,0,0,48,&lv_font_montserrat_20,ACCENT);
+    lv_obj_set_style_text_align(symbol,LV_TEXT_ALIGN_CENTER,0); lv_obj_center(symbol);
+    label(row,title,74,5,308,font_body,TEXT);
+    label(row,detail,74,37,308,font_small,MUTED);
+    label(row,LV_SYMBOL_RIGHT,394,24,24,&lv_font_montserrat_20,MUTED);
+    lv_obj_add_flag(row,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(row,color(PRESSED),LV_STATE_PRESSED);
+    lv_obj_add_event_cb(row,navigate,LV_EVENT_CLICKED,(void *)(intptr_t)target);
 }
 
 static void settings(lv_obj_t *screen)
 {
-    heading(screen, "设置", HOME);
-    lv_obj_t *list = list_area(screen, 111);
-    char caption[48];
-    if (idle_save_failed) snprintf(caption, sizeof(caption), "保存失败，轻触重试");
-    else if (idle_seconds) snprintf(caption, sizeof(caption), "空闲 %u 秒", idle_seconds);
-    else snprintf(caption, sizeof(caption), "已关闭");
-    list_row(list, "自动锁屏", caption, 0, change_idle, NULL);
-    list_row(list, "声音与显示", "", 1, navigate, (void *)(intptr_t)TUNING);
-    list_row(list, "Wi-Fi", "连接无线网络", 2, navigate, (void *)(intptr_t)WIFI);
-    bool signed_in = !strcmp(field(network_state(), "status", ""), "logged_in");
-    if (signed_in)
-        list_row(list, "退出网易云账户", field(network_state(), "nickname", ""), 3, navigate, (void *)(intptr_t)LOGOUT);
-    int next = signed_in ? 4 : 3;
-    if (!managed) {
-        list_row(list, "结束预览", "返回原机界面", next, action, "exit");
-    }
+    label(screen,"系统设置",24,22,432,font_title,TEXT);
+    if(!managed) button(screen,"结束",356,12,100,58,false,action,"exit");
+    lv_obj_t *list=list_area(screen,82);
+    settings_row(list,LV_SYMBOL_WIFI,"Wi-Fi","无线网络",0,WIFI);
+    settings_row(list,LV_SYMBOL_BLUETOOTH,"蓝牙","设备名称与配对",1,BT_MANAGE);
+    settings_row(list,LV_SYMBOL_EYE_OPEN,"显示","屏幕亮度",2,DISPLAY);
+    char idle[48];
+    if(idle_seconds) snprintf(idle,sizeof(idle),"空闲 %u 秒",idle_seconds); else snprintf(idle,sizeof(idle),"已关闭");
+    settings_row(list,LV_SYMBOL_BELL,"自动锁屏",idle,3,TIMEOUT);
+    settings_row(list,LV_SYMBOL_FILE,"关于设备","YZ61 V3.2",4,ABOUT);
+    if(!strcmp(field(network_state(),"status",""),"logged_in"))
+        settings_row(list,LV_SYMBOL_AUDIO,"网易云账户","退出登录",5,LOGOUT);
+    restore_scroll(list,SETTINGS);
+    dock(screen,TAB_SYSTEM);
 }
 
 static void confirm_logout(lv_obj_t *screen)
@@ -1008,6 +1425,7 @@ static void update_clock(lv_timer_t *timer)
         return;
     }
     if (page == BOOT_WAIT) return;
+    refresh_progress();
     reconcile_online_playback();
     if (pending_event_id && milliseconds() >= pending_event_deadline) {
         pending_event_id = 0;
@@ -1041,48 +1459,37 @@ static void update_clock(lv_timer_t *timer)
 static void screensaver(lv_obj_t *screen)
 {
     playback_view info = playback_now();
-    int clock_top = info.visible ? 12 : 132;
+    /* A lock screen is a glanceable clock, not a second full player. The
+     * current track and basic controls remain available during playback. */
+    bool show_player = info.visible && (info.controls || info.playing || info.aux);
+    int clock_top = show_player ? 29 : 116;
     clock_time = label(screen, "--:--", 24, clock_top, 432, font_clock, TEXT);
     lv_obj_set_style_text_align(clock_time, LV_TEXT_ALIGN_CENTER, 0);
     clock_date = label(screen, "", 24, clock_top + 120, 432, font_small, MUTED);
     lv_obj_set_style_text_align(clock_date, LV_TEXT_ALIGN_CENTER, 0);
-    if (info.visible) {
-        lv_obj_t *playing=card(screen,24,169,432,226);
-        label(playing,info.title,20,10,392,font_body,TEXT);
-        const char *detail = control_error ? control_error : info.detail;
-        label(playing,detail,20,43,392,font_small,MUTED);
-        if (info.controls) {
-            playback_buttons(playing,74,&info);
-            if (source_known) lock_volume_buttons(playing,150);
-        } else if (info.aux && source_known) {
-            label(playing,"音量与静音",20,94,392,font_small,MUTED);
-            lock_volume_buttons(playing,145);
-        } else if (active_audio_view==BLUETOOTH && source_known) {
-            label(playing,"请在连接设备上控制播放",20,94,392,font_small,MUTED);
-            lock_volume_buttons(playing,145);
-        } else {
-            label(playing,"在连接设备上控制播放",20,123,392,font_small,MUTED);
-        }
+    if (show_player) {
+        lv_obj_t *playing = card(screen, 24, 203, 432, 148);
+        label(playing, info.title, 20, 10, 392, font_body, TEXT);
+        label(playing, control_error ? control_error : info.detail,
+              20, 44, 392, font_small, MUTED);
+        playback_buttons(playing, 78, &info);
+    } else if (info.visible) {
+        lv_obj_t *status = label(screen, info.detail, 24, 310, 432, font_small, MUTED);
+        lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_CENTER, 0);
     }
-    button(screen,"解锁",24,405,432,58,false,unlock,NULL);
-    /* Touching the clock can unlock; the music card itself stays interactive. */
-    lv_obj_t *wake=lv_obj_create(screen);
-    lv_obj_remove_style_all(wake);
-    lv_obj_set_pos(wake,0,0);
-    lv_obj_set_size(wake,480,info.visible ? 165 : 397);
-    lv_obj_add_flag(wake,LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(wake,LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(wake,unlock,LV_EVENT_CLICKED,NULL);
+    /* No transparent overlay over controls and no implicit clock tap. */
+    button(screen, "轻触解锁", 120, 392, 240, 64, false, unlock, NULL);
     update_clock(NULL);
 }
 
 static void render(void)
 {
     lv_obj_t *screen = lv_screen_active();
-    remember_playlist_scroll();
+    remember_scroll();
     clock_time = NULL;
     clock_date = NULL;
     playlist_status = NULL;
+    progress_caption=progress_value=NULL;
     boot_countdown = NULL;
     lv_obj_clean(screen);
     lv_obj_set_style_bg_color(screen, color(BG), 0);
@@ -1092,6 +1499,9 @@ static void render(void)
         case LOCKED: screensaver(screen); break;
         case LOGIN: login(screen); break;
         case SETTINGS: settings(screen); break;
+        case DISPLAY: display_page(screen); break;
+        case TIMEOUT: timeout_page(screen); break;
+        case ABOUT: about_page(screen); break;
         case TRACKS: tracks(screen); break;
         case SOURCES: sources(screen); break;
         case PLAYLISTS: playlists(screen); break;
@@ -1099,6 +1509,7 @@ static void render(void)
         case LOCAL: local_library(screen); break;
         case LOGOUT: confirm_logout(screen); break;
         case BLUETOOTH: bluetooth_page(screen); break;
+        case BT_MANAGE: bluetooth_manage_page(screen); break;
         case BLUETOOTH_NAME: bluetooth_name_page(screen); break;
         case AUX: aux_page(screen); break;
         case WIFI: wifi_page(screen); break;
@@ -1114,10 +1525,10 @@ static void render(void)
 static void update_state(lv_timer_t *timer)
 {
     (void)timer;
-    if (choose_only || page == BOOT_CHOICE || page == WIFI_PASSWORD || page == WIFI || page == BLUETOOTH_NAME) return;
+    if (choose_only || page == BOOT_CHOICE || page == WIFI_PASSWORD || page == WIFI || page == BLUETOOTH_NAME || page == BT_MANAGE) return;
     for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev))
         if (lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) return;
-    if (playlist_list && lv_obj_is_scrolling(playlist_list)) return;
+    if (scroll_list && lv_obj_is_scrolling(scroll_list)) return;
     /* The metadata service refreshes state.json mtime every five seconds, even if
      * the JSON is unchanged. This catches a stopped service without
      * inventing a playing state from a stale file. */
@@ -1149,13 +1560,30 @@ static void update_state(lv_timer_t *timer)
     if (strcmp(contents, state_contents) == 0) { if (liveness_changed) render(); return; }
     cJSON *next = cJSON_Parse(contents);
     if (!cJSON_IsObject(next)) { cJSON_Delete(next); return; }
+    cJSON *old_playback=cJSON_GetObjectItemCaseSensitive(state,"playback");
+    cJSON *new_playback=cJSON_GetObjectItemCaseSensitive(next,"playback");
+    if (cJSON_IsObject(old_playback) && cJSON_IsObject(new_playback)) {
+        cJSON *old_pos=cJSON_DetachItemFromObjectCaseSensitive(old_playback,"position_ms");
+        cJSON *new_pos=cJSON_DetachItemFromObjectCaseSensitive(new_playback,"position_ms");
+        bool position_only=!liveness_changed && cJSON_Compare(state,next,true);
+        if(position_only) {
+            cJSON_Delete(old_pos);
+            if(new_pos) cJSON_AddItemToObject(old_playback,"position_ms",new_pos);
+            memcpy(state_contents,contents,count+1);
+            cJSON_Delete(next);
+            refresh_progress();
+            return;
+        }
+        if(old_pos) cJSON_AddItemToObject(old_playback,"position_ms",old_pos);
+        if(new_pos) cJSON_AddItemToObject(new_playback,"position_ms",new_pos);
+    }
     bool matches = network_matches(next);
     const cJSON *selection = cJSON_GetObjectItemCaseSensitive(next, "selected_playlist");
     bool requested = matches && *requested_playlist &&
                      !strcmp(requested_playlist, field(selection, "id", ""));
     bool waiting = page == LOCKED && unlocked_page == PLAYLISTS;
     /* Destroy widgets before freeing the state strings referenced by their rows. */
-    remember_playlist_scroll();
+    remember_scroll();
     lv_obj_clean(lv_screen_active());
     cJSON_Delete(state);
     state = next;
@@ -1168,13 +1596,19 @@ static void update_state(lv_timer_t *timer)
         network_error = NULL;
     }
     const char *status = matches ? field(next, "status", "unconfigured") : "";
-    if (!strcmp(status, "logged_in") && page == LOGIN) page = PLAYLISTS;
+    if (!strcmp(status, "logged_in") && page == LOGIN) { page=PLAYLISTS; panel_nav_visit(&navigation,page); }
     if (requested) {
+        panel_nav_select(&navigation,requested_playlist);
         if (page == PLAYLISTS) page = TRACKS;
         if (waiting) unlocked_page = TRACKS;
+        if (navigation.library==PLAYLISTS) panel_nav_visit(&navigation,TRACKS);
         requested_playlist[0] = 0;
+    } else if (matches && *field(selection,"id","")) {
+        panel_nav_select(&navigation,field(selection,"id",""));
     }
-    if (matches && strcmp(status, "logged_in") && page == TRACKS) page = PLAYLISTS;
+    if (matches && panel_auth_can_scan(status,true) && navigation.library==TRACKS) {
+        panel_nav_visit(&navigation,PLAYLISTS); if(page==TRACKS) page=PLAYLISTS;
+    }
     render();
 }
 
@@ -1298,7 +1732,7 @@ int main(int argc, char **argv)
             nanosleep(&delay, NULL);
             continue;
         }
-        if (local_poll() && (page == HOME || page == LOCKED)) render();
+        if (local_poll() && (page == HOME || page == LOCKED || page == LOCAL)) render();
         wifi_poll_ui();
         audio_poll_ui();
         lv_timer_handler();

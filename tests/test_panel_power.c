@@ -1,50 +1,46 @@
 #include <assert.h>
-
 #include "../native/panel_power.c"
 
-int main(void)
-{
-    /* A button held when the UI starts must be released before use. */
-    assert(sample_key('0', 100) == PANEL_POWER_NONE);
-    assert(sample_key('0', 2200) == PANEL_POWER_NONE);
-    assert(sample_key('1', 2250) == PANEL_POWER_NONE);
-    assert(sample_key('1', 2280) == PANEL_POWER_NONE);
+static bool released(void) { return initialized && armed && !candidate_pressed && !pressed && last_sample_at-candidate_since>=DEBOUNCE_MS; }
+static void reset(void) { initialized=armed=pressed=candidate_pressed=long_sent=false; candidate_since=pressed_since=last_sample_at=0; }
+static void no_event(char level,uint64_t from,uint64_t through) {
+    for (uint64_t t=from;t<=through;t+=100) assert(sample_key(level,t)==PANEL_POWER_NONE);
+}
+int main(void) {
+    /* Already held during boot; even a 200ms release glitch cannot arm. */
+    reset(); no_event('0',100,4100); assert(!released());
+    no_event('1',4200,4400); no_event('0',4500,8500); assert(!released());
+    no_event('1',8600,9500); assert(!released());
+    assert(sample_key('1',9600)==PANEL_POWER_NONE && released());
 
-    /* Contact bounce produces a single short press on stable release. */
-    assert(sample_key('0', 2300) == PANEL_POWER_NONE);
-    assert(sample_key('1', 2310) == PANEL_POWER_NONE);
-    assert(sample_key('0', 2320) == PANEL_POWER_NONE);
-    assert(sample_key('0', 2350) == PANEL_POWER_NONE);
-    assert(sample_key('1', 2400) == PANEL_POWER_NONE);
-    assert(sample_key('1', 2430) == PANEL_POWER_SHORT);
-    assert(sample_key('1', 2500) == PANEL_POWER_NONE);
+    /* Short press once despite contact bounce. */
+    assert(sample_key('0',9700)==PANEL_POWER_NONE);
+    assert(sample_key('1',9710)==PANEL_POWER_NONE);
+    assert(sample_key('0',9720)==PANEL_POWER_NONE);
+    assert(sample_key('0',9750)==PANEL_POWER_NONE);
+    assert(sample_key('1',9800)==PANEL_POWER_NONE);
+    assert(sample_key('1',9830)==PANEL_POWER_SHORT && released());
+    assert(sample_key('1',9900)==PANEL_POWER_NONE);
 
-    /* A held key fires once; its release never toggles the screen. */
-    assert(sample_key('0', 3000) == PANEL_POWER_NONE);
-    assert(sample_key('0', 3030) == PANEL_POWER_NONE);
-    for (uint64_t time = 3100; time <= 5900; time += 100)
-        assert(sample_key('0', time) == PANEL_POWER_NONE);
-    assert(sample_key('0', 5999) == PANEL_POWER_NONE);
-    assert(sample_key('0', 6000) == PANEL_POWER_LONG);
-    assert(sample_key('0', 7000) == PANEL_POWER_NONE);
-    assert(sample_key('1', 7010) == PANEL_POWER_NONE);
-    assert(sample_key('1', 7040) == PANEL_POWER_NONE);
+    /* Long press fires once even while held; a new boot must ignore the held key until stable release. */
+    no_event('0',10000,12900); assert(sample_key('0',13000)==PANEL_POWER_LONG);
+    assert(!released()); no_event('0',13100,15000);
+    assert(sample_key('1',15100)==PANEL_POWER_NONE && !released());
+    assert(sample_key('1',15130)==PANEL_POWER_NONE && released());
 
-    /* A blocked UI or Bluetooth call cannot turn a brief press into shutdown. */
-    assert(sample_key('0', 8000) == PANEL_POWER_NONE);
-    assert(sample_key('0', 8030) == PANEL_POWER_NONE);
-    assert(sample_key('1', 11010) == PANEL_POWER_NONE);
-    assert(sample_key('1', 11040) == PANEL_POWER_NONE);
-    assert(sample_key('1', 11070) == PANEL_POWER_NONE);
+    /* Boot initial high isn't instant arming; key may settle late. */
+    reset(); assert(sample_key('1',14000)==PANEL_POWER_NONE && !released());
+    no_event('1',14100,14300); no_event('0',14400,19000); assert(!armed);
+    no_event('1',19100,20100); assert(released());
 
-    assert(sample_key('0', 11100) == PANEL_POWER_NONE);
-    assert(sample_key('0', 11130) == PANEL_POWER_NONE);
-    assert(sample_key(0, 11140) == PANEL_POWER_NONE);
-    assert(sample_key('0', 14500) == PANEL_POWER_NONE);
-    assert(sample_key('1', 14510) == PANEL_POWER_NONE);
-    assert(sample_key('1', 14540) == PANEL_POWER_NONE);
-    assert(sample_key('0', 14600) == PANEL_POWER_NONE);
-    assert(sample_key('0', 14630) == PANEL_POWER_NONE);
-    assert(sample_key('1', 14700) == PANEL_POWER_NONE);
-    assert(sample_key('1', 14730) == PANEL_POWER_SHORT);
+    /* A blocked UI or read error during a press requires a new release. */
+    assert(sample_key('0',20200)==PANEL_POWER_NONE); assert(sample_key('0',20230)==PANEL_POWER_NONE);
+    assert(sample_key('1',24000)==PANEL_POWER_NONE && !armed);
+    no_event('1',24100,25000); assert(released());
+    assert(sample_key('0',25100)==PANEL_POWER_NONE); assert(sample_key('0',25130)==PANEL_POWER_NONE);
+    assert(sample_key(0,25140)==PANEL_POWER_NONE); no_event('0',25200,29000); assert(!armed);
+    no_event('1',29100,30100); assert(released());
+    assert(sample_key('0',30200)==PANEL_POWER_NONE); assert(sample_key('0',30230)==PANEL_POWER_NONE);
+    assert(sample_key('1',30300)==PANEL_POWER_NONE); assert(sample_key('1',30330)==PANEL_POWER_SHORT);
+    return 0;
 }

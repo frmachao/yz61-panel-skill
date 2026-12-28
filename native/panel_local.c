@@ -2,13 +2,19 @@
 #include "panel_local.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -19,12 +25,25 @@
 #define BL_POWER "/sys/class/backlight/pwm-backlight.0/bl_power"
 #define MEDIA_LIMIT 80
 #define FILE_PATH_SIZE 512
+#ifndef PANEL_LOCAL_PLAYER_PATH
+#define PANEL_LOCAL_PLAYER_PATH "/usr/bin/mplayer"
+#endif
+#define PROGRESS_INTERVAL_MS 500
+#define QUERY_TIMEOUT_MS 2500
 
 static char media[MEDIA_LIMIT][FILE_PATH_SIZE];
 static int media_count;
 static int selected = -1;
 static pid_t player;
 static int player_input = -1;
+static int player_output = -1;
+static int progress_elapsed = -1, progress_duration = -1;
+static uint64_t position_query_at, duration_query_at, last_position_at;
+static bool position_pending, duration_pending, discard_position, saw_eof;
+static char output_line[512];
+static size_t output_used;
+static bool output_overflow;
+static enum local_repeat_mode repeat_mode = LOCAL_REPEAT_OFF;
 static bool paused;
 static bool failed;
 static bool stopping;
@@ -155,11 +174,18 @@ void local_scan(void)
     if (local_active()) return;
     const char *root = getenv("PANEL_MEDIA_DIR");
     if (!root || root[0] != '/') root = "/mnt/sdcard";
+    char previous[FILE_PATH_SIZE] = "";
+    if (selected >= 0 && selected < media_count)
+        memcpy(previous, media[selected], sizeof(previous));
     media_count = 0;
     selected = -1;
     unsigned remaining = 900;
     scan_directory(root, 0, &remaining);
     qsort(media, media_count, sizeof(media[0]), compare_paths);
+    for (int i = 0; *previous && i < media_count; ++i) {
+        if (!strcmp(previous, media[i])) { selected = i; break; }
+    }
+    if (selected < 0) failed = false;
 }
 
 int local_count(void) { return media_count; }
@@ -175,23 +201,174 @@ const char *local_title(int index)
     return name ? name + 1 : media[index];
 }
 
+static uint64_t local_now(void)
+{
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
+    return (uint64_t)value.tv_sec * 1000 + (uint64_t)value.tv_nsec / 1000000;
+}
+
+static bool command(const char *text)
+{
+    if (player_input < 0) return false;
+    size_t count = strlen(text);
+    /* Every command fits PIPE_BUF; a nonblocking pipe cannot split it. */
+    return write(player_input, text, count) == (ssize_t)count;
+}
+
+static int response_ms(const char *value)
+{
+    char *end;
+    errno = 0;
+    double seconds = strtod(value, &end);
+    if (end == value || *end != '\0' || errno || !isfinite(seconds) ||
+        seconds < 0 || seconds > (INT_MAX - 1) / 1000.0) return -1;
+    return (int)(seconds * 1000 + 0.5);
+}
+
+static void output_response(char *line, uint64_t now)
+{
+    /* Only the solicited numeric answers affect the playback model. */
+    if (position_pending && !strncmp(line, "ANS_TIME_POSITION=", 18)) {
+        int value = response_ms(line + 18);
+        position_pending = false;
+        if (discard_position) {
+            discard_position = false;
+            position_query_at = 0;
+            return;
+        }
+        if (value >= 0) {
+            progress_elapsed = value;
+            last_position_at = now;
+        }
+    } else if (duration_pending && !strncmp(line, "ANS_LENGTH=", 11)) {
+        int value = response_ms(line + 11);
+        duration_pending = false;
+        if (value > 0) progress_duration = value;
+    } else if (!strncmp(line, "Exiting... (End of file)", 23) || !strcmp(line, "EOF code: 1")) {
+        saw_eof = true;
+    }
+}
+
+static void drain_output(uint64_t now)
+{
+    if (player_output < 0) return;
+    /* Bound work even if MPlayer prints extensive decoder diagnostics. */
+    char chunk[1024];
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        ssize_t size = read(player_output, chunk, sizeof(chunk));
+        if (size <= 0) return;
+        for (ssize_t i = 0; i < size; ++i) {
+            unsigned char c = (unsigned char)chunk[i];
+            if (c == '\n' || c == '\r') {
+                if (!output_overflow && output_used) {
+                    output_line[output_used] = 0;
+                    output_response(output_line, now);
+                }
+                output_used = 0;
+                output_overflow = false;
+            } else if (!output_overflow) {
+                if (c == '\0' || output_used + 1 >= sizeof(output_line)) output_overflow = true;
+                else output_line[output_used++] = (char)c;
+            }
+        }
+    }
+}
+
+static void sample_progress(uint64_t now)
+{
+    if (position_pending && now - position_query_at >= QUERY_TIMEOUT_MS) {
+        position_pending = false;
+        discard_position = false;
+    }
+    if (duration_pending && now - duration_query_at >= QUERY_TIMEOUT_MS)
+        duration_pending = false;
+    if (progress_elapsed >= 0 && now - last_position_at >= QUERY_TIMEOUT_MS)
+        progress_elapsed = -1;
+    if (!position_pending && (!position_query_at || now - position_query_at >= PROGRESS_INTERVAL_MS)) {
+        /* Ordinary slave queries can wake an already-paused MPlayer 1.3. */
+        if (command("pausing_keep_force get_time_pos\n")) {
+            position_query_at = now;
+            position_pending = true;
+        }
+    }
+    if (!duration_pending && (!duration_query_at || now - duration_query_at >=
+                              (progress_duration > 0 ? 5000 : PROGRESS_INTERVAL_MS))) {
+        if (command("pausing_keep_force get_time_length\n")) {
+            duration_query_at = now;
+            duration_pending = true;
+        }
+    }
+}
+
+bool local_progress(int *elapsed_ms, int *duration_ms)
+{
+    if (elapsed_ms) *elapsed_ms = progress_elapsed;
+    if (duration_ms) *duration_ms = progress_duration;
+    return player > 0 && progress_elapsed >= 0 && progress_duration > 0;
+}
+
+bool local_seek(int position_ms)
+{
+    if (!player || progress_duration <= 0 || position_ms < 0 || position_ms > progress_duration)
+        return false;
+    /* Do not seek exactly to EOF, which would advance the current queue. */
+    if (position_ms == progress_duration) --position_ms;
+    char text[80];
+    snprintf(text, sizeof(text), "pausing_keep_force seek %d.%03d 2\n", position_ms / 1000, position_ms % 1000);
+    if (!command(text)) return false;
+    /* The old in-flight sample predates the seek. Never present the requested
+     * position as confirmed until a following slave query actually replies. */
+    progress_elapsed = -1;
+    discard_position = position_pending;
+    if (!position_pending) position_query_at = 0;
+    return true;
+}
+
+enum local_repeat_mode local_repeat(void) { return repeat_mode; }
+void local_repeat_set(enum local_repeat_mode mode)
+{
+    if (mode >= LOCAL_REPEAT_OFF && mode <= LOCAL_REPEAT_ONE) repeat_mode = mode;
+}
+
 static void reset_player(void)
 {
     if (player_input >= 0) close(player_input);
-    player_input = -1;
+    if (player_output >= 0) close(player_output);
+    player_input = player_output = -1;
     player = 0;
     paused = false;
+    progress_elapsed = progress_duration = -1;
+    position_query_at = duration_query_at = last_position_at = 0;
+    position_pending = duration_pending = discard_position = saw_eof = false;
+    output_used = 0;
+    output_overflow = false;
 }
 
 bool local_poll(void)
 {
     if (!player) return false;
+    uint64_t now = local_now();
+    drain_output(now);
     int status;
-    if (waitpid(player, &status, WNOHANG) != player) return false;
-    failed = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+    pid_t exited = waitpid(player, &status, WNOHANG);
+    if (!exited) {
+        if (!stopping) sample_progress(now);
+        return false;
+    }
+    if (exited < 0 && errno == EINTR) return false;
+    /* A child may exit between the first drain and waitpid. Read final EOF. */
+    drain_output(now);
+    bool success = exited == player && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    /* Never loop a file that failed to produce any evidence of real playback. */
+    bool finished = success && (saw_eof || (progress_duration > 0 && last_position_at));
+    failed = !stopping && !finished;
     reset_player();
-    if (!stopping && !failed && selected >= 0 && selected + 1 < media_count)
-        local_play(selected + 1);
+    if (!stopping && finished && selected >= 0) {
+        if (repeat_mode == LOCAL_REPEAT_ONE) local_play(selected);
+        else if (selected + 1 < media_count) local_play(selected + 1);
+        else if (repeat_mode == LOCAL_REPEAT_ALL && media_count) local_play(0);
+    }
     return true;
 }
 
@@ -225,33 +402,45 @@ void local_play(int index)
     selected = index;
     failed = true;
 
-    int input[2];
+    int input[2], output[2];
     if (pipe(input) != 0) return;
+    if (pipe(output) != 0) { close(input[0]); close(input[1]); return; }
+    if (fcntl(input[1], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(input[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(output[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(output[0], F_SETFD, FD_CLOEXEC) < 0) {
+        close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+        return;
+    }
     pid_t parent = getpid();
     pid_t child = fork();
     if (child == 0) {
         signal(SIGPIPE, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
-        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent) _exit(1);
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) _exit(1);
+#endif
+        if (getppid() != parent) _exit(1);
         close(input[1]);
-        if (dup2(input[0], STDIN_FILENO) < 0) _exit(1);
+        close(output[0]);
+        if (dup2(input[0], STDIN_FILENO) < 0 ||
+            dup2(output[1], STDOUT_FILENO) < 0 || dup2(output[1], STDERR_FILENO) < 0) _exit(1);
         if (input[0] != STDIN_FILENO) close(input[0]);
-        execl("/usr/bin/mplayer", "mplayer", "-noconfig", "all", "-slave",
+        if (output[1] != STDOUT_FILENO && output[1] != STDERR_FILENO) close(output[1]);
+        execl(PANEL_LOCAL_PLAYER_PATH, "mplayer", "-noconfig", "all", "-slave",
               "-nolirc", "-novideo", "-ao", "alsa:device=speaker", "-quiet",
               media[index], (char *)NULL);
         _exit(1);
     }
     close(input[0]);
-    if (child < 0 || fcntl(input[1], F_SETFL, O_NONBLOCK) < 0) {
-        if (child > 0) {
-            kill(child, SIGTERM);
-            waitpid(child, NULL, 0);
-        }
-        close(input[1]);
+    close(output[1]);
+    if (child < 0) {
+        close(input[1]); close(output[0]);
         return;
     }
     player = child;
     player_input = input[1];
+    player_output = output[0];
     failed = false;
 }
 
@@ -259,7 +448,7 @@ void local_toggle(void)
 {
     if (!player) {
         local_play(selected);
-    } else if (write(player_input, "pause\n", 6) == 6) {
+    } else if (command("pause\n")) {
         paused = !paused;
     }
 }

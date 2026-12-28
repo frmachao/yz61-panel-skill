@@ -309,6 +309,7 @@ static void wifi_saved_page(lv_obj_t *screen)
     if (confirm) {
         lv_obj_t *warning = label(screen, item->connected ? "这将断开当前 Wi-Fi。再次连接时需要重新输入密码。" :
                                   "移除已保存的配置。再次连接时需要重新输入密码。", 24, 222, 432, font_body, TEXT);
+        lv_obj_set_height(warning, LV_SIZE_CONTENT);
         lv_label_set_long_mode(warning, LV_LABEL_LONG_WRAP);
         button(screen, "确认忘记", 24, 336, 432, 58, true, wifi_saved_forget_confirm, NULL);
         button(screen, "取消", 24, 406, 432, 58, false, wifi_saved_forget_cancel, NULL);

@@ -16,6 +16,7 @@ import (
 	"crypto/aes"
 	"crypto/md5" // protocol checksum, not a security primitive
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -39,6 +40,8 @@ import (
 const directHost = "direct.netease.invalid"
 const neteaseOrigin = "https://interfacepc.music.163.com"
 const directDailyID = "daily-recommendation"
+const directTrackArtPrefix = "track-art-"
+const directTrackArtLimit = 256
 const directQRLife = 120 * time.Second
 const directMetaLimit = 2 * 1024 * 1024
 
@@ -79,19 +82,21 @@ type directTrack struct {
 	image string
 }
 type directTransport struct {
-	mu         sync.Mutex
-	upstream   http.RoundTripper
-	artwork    http.RoundTripper
-	audio      http.RoundTripper
-	file       string
-	saved      directSession
-	verified   bool
-	qr         directQR
-	playlists  map[string]bool
-	coverIDs   map[string]string
-	covers     map[string]directCover
-	daily      []directTrack
-	dailyUntil time.Time
+	mu                sync.Mutex
+	upstream          http.RoundTripper
+	artwork           http.RoundTripper
+	audio             http.RoundTripper
+	file              string
+	saved             directSession
+	verified          bool
+	qr                directQR
+	playlists         map[string]bool
+	coverIDs          map[string]string
+	covers            map[string]directCover
+	trackArtwork      map[string]string
+	trackArtworkOrder []string
+	daily             []directTrack
+	dailyUntil        time.Time
 }
 
 func directRandom(n int) (string, error) {
@@ -349,6 +354,8 @@ func (d *directTransport) clearLibrary() {
 	d.playlists = map[string]bool{}
 	d.coverIDs = map[string]string{}
 	d.covers = map[string]directCover{}
+	d.trackArtwork = nil
+	d.trackArtworkOrder = nil
 	d.daily = nil
 	d.dailyUntil = time.Time{}
 }
@@ -368,8 +375,12 @@ func (d *directTransport) verify(ctx context.Context, jar map[string]string) err
 	}
 	p := dObject(result["profile"])
 	uid := dID(p["userId"])
-	if uid == "" || cookies["MUSIC_U"] == "" {
-		return dErr(401, "无法确认网易云账号")
+	if cookies["MUSIC_U"] == "" {
+		return dErr(401, "登录已失效")
+	}
+	if uid == "" {
+		// A malformed successful response is not proof that the saved login expired.
+		return dErr(503, "暂时无法确认网易云账号")
 	}
 	old := d.saved
 	d.saved.UserID = uid
@@ -521,15 +532,24 @@ func (d *directTransport) poll(ctx context.Context, id string) (loginResponse, e
 	return d.qrView(), nil
 }
 func (d *directTransport) providerList(ctx context.Context) providersResponse {
-	status := "configured"
+	status, reason := "configured", "面板直连（非官方第三方协议）；支持在线播放"
 	if d.saved.Cookies["MUSIC_U"] != "" {
-		if d.authenticated(ctx) == nil {
+		if err := d.authenticated(ctx); err == nil {
 			status = "logged_in"
+		} else {
+			switch statusOf(err) {
+			case 401:
+				status, reason = "unauthorized", "登录已失效，请重新扫码"
+			case 403:
+				status, reason = "verification_required", "请在网易云官方客户端完成安全验证，再重试"
+			default:
+				status, reason = "restoring", "正在恢复已有登录状态，网络暂不可达时将自动重试"
+			}
 		}
-	} else if d.qr.status == "waiting" || d.qr.status == "authorizing" {
+	} else if (d.qr.status == "waiting" || d.qr.status == "authorizing") && time.Now().Before(d.qr.expires) {
 		status = d.qr.status
 	}
-	return providersResponse{Providers: []descriptor{{ID: "netease", Name: "网易云音乐", Available: true, Status: status, Capabilities: capabilities{Login: true, Playlists: true, Standalone: true, Playback: true}, Reason: "面板直连（非官方第三方协议）；支持在线播放"}}}
+	return providersResponse{Providers: []descriptor{{ID: "netease", Name: "网易云音乐", Available: true, Status: status, Capabilities: capabilities{Login: true, Playlists: true, Standalone: true, Playback: true}, Reason: reason}}}
 }
 func directImage(v any) string {
 	s := dText(v)
@@ -701,12 +721,37 @@ func (d *directTransport) tracks(ctx context.Context, id string, limit int) ([]d
 	}
 	return out, nil
 }
+
+// Keep track-art tokens separate from the ordinary playlist-cover registry.
+// Tokens are derived from normalized artwork metadata, never a playable URL.
+func (d *directTransport) trackCoverPath(image string) string {
+	if image == "" {
+		return ""
+	}
+	version := directImageVersion(image)
+	id := directTrackArtPrefix + version[1:65]
+	if d.trackArtwork == nil {
+		d.trackArtwork = make(map[string]string)
+	}
+	if _, exists := d.trackArtwork[id]; !exists {
+		if len(d.trackArtworkOrder) >= directTrackArtLimit {
+			delete(d.trackArtwork, d.trackArtworkOrder[0])
+			d.trackArtworkOrder = d.trackArtworkOrder[1:]
+		}
+		d.trackArtwork[id] = image
+		d.trackArtworkOrder = append(d.trackArtworkOrder, id)
+	}
+	return "covers?id=" + id
+}
 func (d *directTransport) imageFor(ctx context.Context, id string) (string, error) {
+	if image := d.trackArtwork[id]; image != "" {
+		return image, nil
+	}
 	cover, ok := d.covers[id]
 	if !ok || !d.playlists[cover.playlist] {
 		return "", dErr(404, "封面不可用")
 	}
-	if time.Now().Before(cover.until) {
+	if cover.playlist != directDailyID && time.Now().Before(cover.until) {
 		if cover.image == "" {
 			return "", dErr(404, "封面不可用")
 		}
@@ -726,6 +771,10 @@ func (d *directTransport) imageFor(ctx context.Context, id string) (string, erro
 		return "", dErr(404, "封面不可用")
 	}
 	return cover.image, nil
+}
+func directImageVersion(image string) string {
+	sum := sha256.Sum256([]byte(image))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 func (d *directTransport) fetchImage(ctx context.Context, image string) (string, []byte, error) {
 	image = directImage(image)
@@ -800,17 +849,27 @@ func (d *directTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if e != nil {
 			return directJSON(r, nil, e), nil
 		}
+		version := directImageVersion(image)
+		// HEAD revalidates the image identity from metadata, without hitting the artwork CDN.
+		if method == "HEAD" {
+			resp := directResponse(r, 200, "application/octet-stream", nil)
+			resp.Header.Set("ETag", version)
+			return resp, nil
+		}
 		kind, data, e := d.fetchImage(ctx, image)
 		if e != nil {
 			return directJSON(r, nil, e), nil
 		}
 		d.mu.Lock()
 		_, stillValid := d.covers[q.Get("id")]
+		stillValid = stillValid || d.trackArtwork[q.Get("id")] != ""
 		d.mu.Unlock()
 		if !stillValid {
 			return directJSON(r, nil, dErr(404, "封面不可用")), nil
 		}
-		return directResponse(r, 200, kind, data), nil
+		resp := directResponse(r, 200, kind, data)
+		resp.Header.Set("ETag", version)
+		return resp, nil
 	}
 	if path == "/playback/resolve" && method == "POST" {
 		q, e := url.ParseQuery(r.URL.RawQuery)
@@ -846,10 +905,14 @@ func (d *directTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		var raw []directTrack
 		raw, e = d.tracks(ctx, id, 50)
 		out := []track{}
+		paths := map[string]string{}
 		for _, x := range raw {
 			out = append(out, x.item)
+			if path := d.trackCoverPath(x.image); path != "" {
+				paths[x.item.ID] = path
+			}
 		}
-		value = tracksResponse{Tracks: out}
+		value = tracksResponse{Tracks: out, CoverPaths: paths}
 	default:
 		e = dErr(404, "无此元数据接口")
 	}

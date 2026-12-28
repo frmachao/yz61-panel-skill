@@ -23,20 +23,22 @@ import (
 const defaultDir = "/tmp/panel-client"
 
 type state struct {
-	Provider       string        `json:"provider"`
-	Status         string        `json:"status"`
-	Message        string        `json:"message,omitempty"`
-	QRURL          string        `json:"qr_url,omitempty"`
-	Nickname       string        `json:"nickname,omitempty"`
-	Providers      []descriptor  `json:"providers"`
-	Capabilities   capabilities  `json:"capabilities"`
-	PlaybackReady  bool          `json:"playback_ready"`
-	PlaybackReason string        `json:"playback_reason,omitempty"`
-	Playback       playbackState `json:"playback"`
-	Playlists      []playlist    `json:"playlists"`
-	Tracks         []track       `json:"tracks"`
-	Selected       *playlist     `json:"selected_playlist,omitempty"`
-	EventAck       uint64        `json:"event_ack"`
+	Provider            string        `json:"provider"`
+	Status              string        `json:"status"`
+	Message             string        `json:"message,omitempty"`
+	QRURL               string        `json:"qr_url,omitempty"`
+	Nickname            string        `json:"nickname,omitempty"`
+	Providers           []descriptor  `json:"providers"`
+	Capabilities        capabilities  `json:"capabilities"`
+	PlaybackReady       bool          `json:"playback_ready"`
+	PlaybackReason      string        `json:"playback_reason,omitempty"`
+	Playback            playbackState `json:"playback"`
+	CurrentCoverFile    string        `json:"current_cover_file,omitempty"`
+	CurrentCoverTrackID string        `json:"current_cover_track_id,omitempty"`
+	Playlists           []playlist    `json:"playlists"`
+	Tracks              []track       `json:"tracks"`
+	Selected            *playlist     `json:"selected_playlist,omitempty"`
+	EventAck            uint64        `json:"event_ack"`
 }
 type event struct {
 	ID       uint64 `json:"id"`
@@ -45,23 +47,27 @@ type event struct {
 	Resource string `json:"resource,omitempty"`
 }
 type bridge struct {
-	g             *gateway
-	s             state
-	loginID       string
-	loginUntil    time.Time
-	last          []byte
-	dir           string
-	lastWrite     time.Time
-	coverCancel   context.CancelFunc
-	coverJobs     []coverJob
-	coverSlot     chan struct{}
-	coverResults  <-chan coverResult
-	coverPollAt   time.Time
-	stream        *audioStream
-	player        *audioPlayer
-	queue         []track
-	queueAt       int
-	playerStarter func(string) (*audioPlayer, error)
+	g                                                         *gateway
+	s                                                         state
+	loginID                                                   string
+	loginUntil                                                time.Time
+	last                                                      []byte
+	dir                                                       string
+	lastWrite                                                 time.Time
+	coverCancel                                               context.CancelFunc
+	coverJobs                                                 []coverJob
+	coverSlot                                                 chan struct{}
+	coverResults                                              <-chan coverResult
+	coverPollAt                                               time.Time
+	dailyCoverJob                                             *coverJob
+	dailyCoverAt                                              time.Time
+	currentCoverTrackID, currentCoverOpaque, currentCoverPath string
+	currentCoverJob                                           *coverJob
+	stream                                                    *audioStream
+	player                                                    *audioPlayer
+	queue                                                     []track
+	queueAt                                                   int
+	playerStarter                                             func(string) (*audioPlayer, error)
 }
 
 func blank(provider string, providers []descriptor, ack uint64) state {
@@ -100,7 +106,16 @@ func (b *bridge) applyDescriptor(d descriptor) {
 	} else if !d.Available {
 		b.s.PlaybackReason = clip(d.Reason, 240)
 	} else if b.s.Status != "logged_in" {
-		b.s.PlaybackReason = "登录后可在线播放"
+		switch b.s.Status {
+		case "restoring":
+			b.s.PlaybackReason = "正在恢复登录状态"
+		case "disconnected", "error":
+			b.s.PlaybackReason = "连接恢复后可在线播放"
+		case "verification_required":
+			b.s.PlaybackReason = "请在官方客户端完成安全验证"
+		default:
+			b.s.PlaybackReason = "登录后可在线播放"
+		}
 	}
 }
 func (b *bridge) fail(err error) {
@@ -117,21 +132,25 @@ func (b *bridge) fail(err error) {
 		b.s.Message = "网易云音乐请求失败，请稍后重试"
 		if a.code == 401 || a.code == 403 {
 			b.s.Status = "unauthorized"
+			b.s.Message = "登录已失效，请重新扫码"
+			if a.code == 403 {
+				b.s.Status = "verification_required"
+				b.s.Message = "请在网易云官方客户端完成安全验证，再重试"
+			}
 			b.s.Playlists = []playlist{}
 			b.s.Tracks = []track{}
 			b.s.Selected = nil
 			b.s.Nickname = ""
 			for i := range b.s.Providers {
 				if b.s.Providers[i].ID == b.s.Provider {
-					b.s.Providers[i].Status = "signed_out"
+					b.s.Providers[i].Status = b.s.Status
 				}
 			}
-			b.s.Message = "登录已失效，请重新扫码"
 			b.stopPlaybackProcess()
 			b.queue = nil
 			if b.s.Playback.Status != "" && b.s.Playback.Status != "idle" {
 				b.s.Playback.Status = "error"
-				b.s.Playback.Message = "登录已失效，请重新扫码"
+				b.s.Playback.Message = b.s.Message
 			}
 		}
 	}
@@ -219,10 +238,26 @@ func (b *bridge) choose(id string) {
 		}
 	}
 	if !found {
+		if id == "netease" && b.s.Provider == id {
+			// The native UI may open this source before the first provider response.
+			b.s.Status = "restoring"
+			b.s.Message = "正在连接网易云音乐…"
+			b.refresh()
+			return
+		}
 		b.s.Message = "未知音乐源"
 		return
 	}
 	if id == b.s.Provider {
+		if b.loginID != "" && (b.s.Status == "waiting" || b.s.Status == "authorizing") {
+			return
+		}
+		switch b.s.Status {
+		case "restoring", "disconnected", "error", "verification_required":
+			// Retry immediately rather than displaying a stale provider status.
+			b.refresh()
+			return
+		}
 		// Re-entering the same source from the UI reloads the library but keeps
 		// the current queue and playback (the bridge owns both).
 		saved := b.s.Playback
@@ -243,30 +278,48 @@ func (b *bridge) choose(id string) {
 func (b *bridge) syncAccount() {
 	d, ok := b.descriptor()
 	if !ok {
-		b.s.Status = "unconfigured"
-		b.s.Message = "该音乐源尚未配置"
-		return
-	}
-	b.applyDescriptor(d)
-	if !d.Available {
-		b.resetPlayback()
-		b.cancelCovers()
-		b.s.Status = "unconfigured"
+		b.s.Status = "restoring"
+		b.s.Message = "正在连接网易云音乐…"
 		b.s.PlaybackReady = false
-		b.s.Message = clip(d.Reason, 240)
 		return
 	}
-	if d.Status == "logged_in" || d.Status == "ready" {
+	if !d.Available {
+		b.s.Status = "disconnected"
+		b.s.Message = clip(d.Reason, 240)
+		b.applyDescriptor(d)
+		return
+	}
+	switch d.Status {
+	case "logged_in", "ready":
 		if err := b.account(); err != nil {
 			b.fail(err)
 		}
 		return
+	case "unconfigured", "configured", "signed_out", "unauthorized", "waiting", "authorizing":
+		// The active QR flow is kept by refresh. If the bridge no longer has
+		// its QR session, these last two states mean no saved account exists;
+		// an explicit scan tap can resume the existing unexpired QR.
+		b.resetPlayback()
+		b.cancelCovers()
+		b.s = blank(b.s.Provider, b.s.Providers, b.s.EventAck)
+		b.s.Message = "请先登录音乐服务"
+		if d.Status == "unauthorized" {
+			b.s.Status = "unauthorized"
+			b.s.Message = "登录已失效，请重新扫码"
+		}
+	case "verification_required":
+		b.s.Status = "verification_required"
+		b.s.Message = "请在网易云官方客户端完成安全验证，再重试"
+	case "disconnected", "error":
+		b.s.Status = d.Status
+		b.s.Message = "网易云音乐服务暂不可达，请重试"
+	default:
+		b.s.Status = "restoring"
+		b.s.Message = "正在恢复已有登录状态，请稍候…"
 	}
-	b.s.Status = "unconfigured"
-	b.resetPlayback()
-	b.s.Message = "请先登录音乐服务"
-	b.s.PlaybackReady = false
 	b.s.QRURL = ""
+	b.loginID = ""
+	b.applyDescriptor(d)
 }
 func (b *bridge) loginUpdate(v loginResponse) {
 	switch v.Status {
@@ -315,6 +368,15 @@ func (b *bridge) login() {
 	if b.s.Provider != "netease" {
 		b.syncAccount()
 		return
+	}
+	switch b.s.Status {
+	case "unconfigured", "unauthorized", "waiting", "authorizing":
+	default:
+		// A stale login tap during boot/reconnect must not replace a saved session.
+		b.refresh()
+		if b.s.Status != "unconfigured" && b.s.Status != "unauthorized" {
+			return
+		}
 	}
 	var v loginResponse
 	if err := b.g.call("POST", "providers/netease/login", &v); err != nil {
@@ -374,6 +436,9 @@ func (b *bridge) loadPlaylist(id string) {
 		t.Provider = b.s.Provider
 		t.Title = clip(t.Title, 180)
 		t.Artist = clip(t.Artist, 160)
+		if opaque, ok := coverID(v.CoverPaths[t.ID]); ok && trackCoverTag(opaque) != "" {
+			t.coverOpaque = opaque
+		}
 		available := true
 		t.PlaybackAvailable = &available
 		out = append(out, t)
@@ -444,32 +509,22 @@ func (b *bridge) refresh() {
 		b.fail(err)
 		return
 	}
-	d, ok := b.descriptor()
-	if !ok {
-		b.cancelCovers()
-		b.resetPlayback()
-		b.s.PlaybackReady = false
-		b.s.Status = "unconfigured"
-		return
-	}
 	if b.loginID != "" && (prior == "waiting" || prior == "authorizing") {
 		return
 	}
-	if !d.Available {
-		b.syncAccount()
+	if d, ok := b.descriptor(); ok && d.Available && (d.Status == "logged_in" || d.Status == "ready") && prior == "logged_in" {
+		b.applyDescriptor(d)
 		return
 	}
-	if d.Status == "logged_in" || d.Status == "ready" {
-		if prior != "logged_in" {
-			b.syncAccount()
-		} else {
-			b.applyDescriptor(d)
-		}
-	} else if prior != "unconfigured" {
-		b.cancelCovers()
-		b.resetPlayback()
-		b.s = blank(b.s.Provider, b.s.Providers, b.s.EventAck)
-		b.syncAccount()
+	b.syncAccount()
+}
+
+func refreshInterval(status string) time.Duration {
+	switch status {
+	case "restoring", "disconnected", "error":
+		return 5 * time.Second
+	default:
+		return 30 * time.Second
 	}
 }
 func readEvent(dir string) event {
@@ -486,6 +541,7 @@ func readEvent(dir string) event {
 	return v
 }
 func (b *bridge) publish() error {
+	b.syncCurrentCover()
 	snapshot := b.s
 	body, err := json.Marshal(snapshot)
 	for err == nil && len(body) >= 64000 && (len(snapshot.Tracks) > 0 || len(snapshot.Playlists) > 0) {
@@ -558,12 +614,12 @@ func run(ctx context.Context, c config, dir string) error {
 	defer b.resetPlayback()
 	lastEvent := readEvent(dir).ID
 	b.s.EventAck = lastEvent
-	b.s.Status = "disconnected"
+	b.s.Status = "restoring"
 	b.s.Message = "正在连接网易云音乐…"
 	_ = b.publish()
 	b.refresh()
 	_ = b.publish()
-	nextRefresh := time.Now().Add(30 * time.Second)
+	nextRefresh := time.Now().Add(refreshInterval(b.s.Status))
 	nextLogin := time.Now()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -593,7 +649,7 @@ func run(ctx context.Context, c config, dir string) error {
 		}
 		if !now.Before(nextRefresh) {
 			b.refresh()
-			nextRefresh = now.Add(30 * time.Second)
+			nextRefresh = time.Now().Add(refreshInterval(b.s.Status))
 		}
 		_ = b.publish()
 	}

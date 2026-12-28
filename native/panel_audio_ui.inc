@@ -89,26 +89,23 @@ static void audio_refresh_bt(void)
     bt_next_poll = milliseconds() + bt_poll_delay(milliseconds());
 }
 
-static void audio_enter(enum view target)
+static bool audio_enter(enum view target)
 {
-    if (target != BLUETOOTH && target != AUX) return;
-    local_stop();
-    (void)stop_online_now(1500);
-    audio_message = NULL;
-    if (target == BLUETOOTH) {
-        if (!source_known || selected_source != PANEL_AUDIO_DIGITAL) audio_select_digital();
-        /* A delayed BlueZ response must not stall touch or power-key polling. */
-        bt_next_poll = 0;
-    } else {
-        source_known = audio_ensure_initialized() && panel_audio_select(PANEL_AUDIO_AUX);
-        if (source_known) selected_source = PANEL_AUDIO_AUX;
-        else audio_message = "AUX 音源切换失败";
-    }
+    if (target != BLUETOOTH && target != AUX) return false;
+    /* Returning from a management page is navigation, not a new switch. */
+    if (active_audio_view == target && source_known &&
+        (target != BLUETOOTH || (bt_known && bt_state.powered))) return true;
+    if (!prepare_source(target == BLUETOOTH ? PANEL_SOURCE_BLUETOOTH : PANEL_SOURCE_AUX))
+        return false;
+    active_audio_view = target;
+    if (target == BLUETOOTH) bt_next_poll = 0;
+    return true;
 }
 
 static void bluetooth_pair(lv_event_t *event)
 {
     (void)event;
+    if (active_audio_view != BLUETOOTH) return;
     bool enable = !bt_known || !panel_audio_pairing_open(&bt_state);
     if (enable && !panel_audio_agent_ready()) audio_message = "配对服务未就绪，请稍后重试";
     else audio_message = panel_audio_pairing(enable) ? NULL : "配对设置失败";
@@ -145,7 +142,7 @@ static void bt_send_pending(void)
 static void bluetooth_send_transport(const char *action)
 {
     if (bt_transport_pending() || !bt_known || !bt_state.paired || !bt_state.connected ||
-        !source_known || selected_source != PANEL_AUDIO_DIGITAL) return;
+        active_audio_view != BLUETOOTH || !source_known || selected_source != PANEL_AUDIO_DIGITAL) return;
     const char *command = NULL;
     if (!strcmp(action, "toggle"))
         command = bt_is_playing() ? "Pause" : "Play";
@@ -239,7 +236,7 @@ static void bluetooth_name_cancel(lv_event_t *event)
     bluetooth_name_hint = NULL;
     bluetooth_name_draft[0] = 0;
     audio_refresh_bt();
-    page = BLUETOOTH;
+    page = BT_MANAGE;
     render();
 }
 
@@ -312,96 +309,107 @@ static void bluetooth_name_page(lv_obj_t *screen)
     lv_obj_add_event_cb(kb, bluetooth_name_keyboard, LV_EVENT_CANCEL, NULL);
 }
 
+static const char *bluetooth_connection_detail(void)
+{
+    if (!bt_known) return "正在读取设备状态";
+    if (!bt_state.powered) return "蓝牙已关闭";
+    if (bt_state.connected) return *bt_state.device ? bt_state.device : "已连接";
+    if (panel_audio_pairing_open(&bt_state)) return "请在手机设置中连接本机";
+    return "等待手机连接";
+}
+
+/* Management is a dedicated page: pairing and rename are not crowded around
+ * the music controls. Closing pairing never disconnects the current phone. */
+static void bluetooth_refresh(lv_event_t *event)
+{
+    (void)event;
+    bt_next_poll = 0;
+    render();
+}
+
+static void bluetooth_manage_page(lv_obj_t *screen)
+{
+    heading(screen,"蓝牙设置",bt_manage_return);
+    lv_obj_t *name=card(screen,24,90,432,86);
+    label(name,"本机蓝牙名称",16,10,284,font_small,MUTED);
+    label(name,bluetooth_adapter_name(),16,40,275,font_body,TEXT);
+    lv_obj_t *edit=button(name,"修改",310,14,106,58,false,bluetooth_name_open,NULL);
+    if(!bt_known) lv_obj_add_state(edit,LV_STATE_DISABLED);
+    lv_obj_t *status=card(screen,24,186,432,90);
+    bool pairing=bt_known&&panel_audio_pairing_open(&bt_state);
+    label(status,bt_known&&bt_state.connected?"已连接":pairing?"等待配对":"连接状态",
+          16,10,400,font_body,bt_known&&bt_state.connected?ACCENT:TEXT);
+    label(status,bluetooth_connection_detail(),16,47,400,font_small,MUTED);
+    if(active_audio_view==BLUETOOTH) {
+        button(screen,pairing?"关闭配对":"开启配对",24,290,208,64,true,bluetooth_pair,NULL);
+        if(bt_known&&bt_state.connected)
+            button(screen,"断开连接",248,290,208,64,false,bluetooth_disconnect,NULL);
+        else button(screen,"刷新状态",248,290,208,64,false,bluetooth_refresh,NULL);
+    } else button(screen,"前往蓝牙音源",24,290,432,64,true,navigate,(void *)(intptr_t)BLUETOOTH);
+    label(screen,audio_message?audio_message:"切换音源会关闭蓝牙，已配对设备保留",
+          24,370,432,font_small,MUTED);
+    dock(screen,bt_manage_return==BLUETOOTH?TAB_LIBRARY:TAB_SYSTEM);
+}
+
 static void bluetooth_page(lv_obj_t *screen)
 {
-    heading(screen, "蓝牙音乐", SOURCES);
-
-    lv_obj_t *name = card(screen, 24, 90, 432, 72);
-    label(name, "本机蓝牙名称", 16, 7, 284, font_small, MUTED);
-    label(name, bluetooth_adapter_name(), 16, 35, 275, font_body, TEXT);
-    lv_obj_t *edit = button(name, "修改", 310, 7, 106, 58, false, bluetooth_name_open, NULL);
-    if (!bt_known) lv_obj_add_state(edit, LV_STATE_DISABLED);
-
-    lv_obj_t *status = card(screen, 24, 168, 432, 80);
-    bool pairing = bt_known && panel_audio_pairing_open(&bt_state);
-    const char *title = !bt_known ? "蓝牙服务不可用" :
-        !bt_state.powered ? "蓝牙已关闭" :
-        bt_state.connected && !bt_state.paired ? "正在配对" :
-        bt_state.connected && !bt_state.services_resolved && !bt_state.control_connected && !*bt_state.player ?
-            "正在连接音频服务" :
-        bt_state.connected ? (*bt_state.title ? bt_state.title : "已配对 · 已连接") :
-        pairing ? "等待配对" : "未连接";
-    label(status, title, 20, 10, 392, font_body, bt_known && bt_state.connected ? ACCENT : TEXT);
-    char detail[256];
-    if (!bt_known) snprintf(detail, sizeof(detail), "请稍后重试");
-    else if (bt_state.connected) {
-        const char *playback = bt_is_playing() ? "正在播放" :
-          !strcmp(bt_state.status, "paused") ? "已暂停" :
-          !strcmp(bt_state.status, "stopped") ? "已停止" : "已连接";
-        snprintf(detail, sizeof(detail), "%s · %s", playback,
-                 *bt_state.artist ? bt_state.artist :
-                 *bt_state.device ? bt_state.device : "蓝牙设备");
-    } else if (pairing)
-        snprintf(detail, sizeof(detail), "请在手机设置中连接本机");
-    else snprintf(detail, sizeof(detail), "开启配对后，在手机中搜索本机");
-    label(status, !source_known || selected_source != PANEL_AUDIO_DIGITAL ?
-          "数字音源未启用，请重试" : detail, 20, 45, 392, font_small, MUTED);
-
-    button(screen, pairing ? "关闭配对" : "开启配对",
-           24, 254, 208, 58, true, bluetooth_pair, NULL);
-    if (!source_known || selected_source != PANEL_AUDIO_DIGITAL)
-        button(screen, "重试音源", 248, 254, 208, 58, false, retry_source, NULL);
-    else if (bt_known && bt_state.connected)
-        button(screen, "断开连接", 248, 254, 208, 58, false, bluetooth_disconnect, NULL);
-    else
-        button(screen, "刷新状态", 248, 254, 208, 58, false, retry_source, NULL);
-
-    if (bt_known && bt_state.connected && bt_state.paired && source_known && selected_source == PANEL_AUDIO_DIGITAL) {
-        bool pending = bt_transport_pending();
-        lv_obj_t *prev = button(screen, LV_SYMBOL_PREV, 24, 319, 100, 58, false, bluetooth_transport, "previous");
-        lv_obj_t *toggle = button(screen, pending ? "等待确认" :
-             bt_is_playing() ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY,
-             136, 319, 208, 58, !pending, bluetooth_transport, "toggle");
-        lv_obj_t *next = button(screen, LV_SYMBOL_NEXT, 356, 319, 100, 58, false, bluetooth_transport, "next");
-        if (pending) {
-            lv_obj_add_state(prev, LV_STATE_DISABLED);
-            lv_obj_add_state(toggle, LV_STATE_DISABLED);
-            lv_obj_add_state(next, LV_STATE_DISABLED);
-        }
-    } else {
-        lv_obj_t *hint = label(screen, bt_known && bt_state.connected ?
-            "正在等待蓝牙音频服务" : "连接后即可控制播放",
-            24, 335, 432, font_small, MUTED);
-        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    heading(screen,"蓝牙音乐",SOURCES);
+    bool active=active_audio_view==BLUETOOTH&&source_known&&selected_source==PANEL_AUDIO_DIGITAL;
+    if(!active) {
+        lv_obj_t *status=card(screen,24,94,432,192);
+        label(status,"蓝牙音源",20,28,392,font_title,TEXT);
+        label(status,audio_message?audio_message:"启用后暂停其他音源",20,88,392,font_body,MUTED);
+        label(status,"已配对的手机仍会保留",20,133,392,font_small,MUTED);
+        button(screen,"启用蓝牙",24,301,208,86,true,retry_source,NULL);
+        button(screen,"蓝牙设置",248,301,208,86,false,navigate,(void *)(intptr_t)BT_MANAGE);
+        dock(screen,TAB_LIBRARY);
+        return;
     }
-    if (source_known && selected_source == PANEL_AUDIO_DIGITAL) audio_volume_row(screen, 383);
-    if (audio_message) label(screen, audio_message, 24, 447, 432, font_small, MUTED);
+    lv_obj_t *player=card(screen,24,90,432,236);
+    lv_obj_t *badge=card(player,20,12,52,52);
+    lv_obj_set_style_bg_color(badge,color(SECONDARY),0);
+    lv_obj_t *icon=label(badge,LV_SYMBOL_BLUETOOTH,0,0,52,&lv_font_montserrat_20,ACCENT);
+    lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0); lv_obj_center(icon);
+    label(player,bluetooth_connection_detail(),86,15,330,font_small,ACCENT);
+    bool connected=bt_known&&bt_state.connected&&bt_state.paired;
+    label(player,connected&&bt_is_playing()?"正在播放":"蓝牙音源",86,42,330,font_small,MUTED);
+    label(player,connected&&*bt_state.title?bt_state.title:connected?"已连接":"未连接",20,78,392,font_title,TEXT);
+    label(player,audio_message?audio_message:*bt_state.artist?bt_state.artist:
+          connected?"请在手机上选择音乐":"先连接手机",20,125,392,font_small,MUTED);
+    if(connected) {
+        bool pending=bt_transport_pending();
+        lv_obj_t *prev=button(player,LV_SYMBOL_PREV,20,158,94,64,false,bluetooth_transport,"previous");
+        lv_obj_t *toggle=button(player,pending?"等待确认":bt_is_playing()?LV_SYMBOL_PAUSE:LV_SYMBOL_PLAY,
+                                128,158,176,64,!pending,bluetooth_transport,"toggle");
+        lv_obj_t *next=button(player,LV_SYMBOL_NEXT,318,158,94,64,false,bluetooth_transport,"next");
+        if(pending) {
+            lv_obj_add_state(prev,LV_STATE_DISABLED); lv_obj_add_state(toggle,LV_STATE_DISABLED);
+            lv_obj_add_state(next,LV_STATE_DISABLED);
+        }
+    } else button(player,"连接手机",20,158,392,64,true,navigate,(void *)(intptr_t)BT_MANAGE);
+    button(screen,"蓝牙设置",24,339,208,64,false,navigate,(void *)(intptr_t)BT_MANAGE);
+    button(screen,"返回播放",248,339,208,64,false,navigate,(void *)(intptr_t)HOME);
+    dock(screen,TAB_LIBRARY);
 }
 
 static void aux_page(lv_obj_t *screen)
 {
-    heading(screen, "AUX 音频输入", SOURCES);
-    bool active = source_known && selected_source == PANEL_AUDIO_AUX;
-    lv_obj_t *status = card(screen, 24, 105, 432, 208);
-    lv_obj_t *symbol = label(status, LV_SYMBOL_AUDIO, 0, 27, 432,
-                             &lv_font_montserrat_20, ACCENT);
-    lv_obj_set_style_text_align(symbol, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_t *title = label(status, active ? "AUX 已启用" : "AUX 未启用",
-                            20, 75, 392, font_title, active ? ACCENT : TEXT);
-    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_t *hint = label(status, "连接音频线后，在外部设备播放",
-                          20, 128, 392, font_small, MUTED);
-    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-    hint = label(status, "本机无法检测线缆或播放状态", 20, 161, 392, font_small, MUTED);
-    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-
-    if (active) {
-        label(screen, "AUX 模拟音量", 24, 329, 432, font_small, MUTED);
-        audio_volume_row(screen, 365);
-    } else {
-        button(screen, "重试启用 AUX", 24, 349, 432, 68, true, retry_source, NULL);
-    }
-    if (audio_message) label(screen, audio_message, 24, 447, 432, font_small, MUTED);
+    heading(screen,"AUX 音频输入",SOURCES);
+    bool active=active_audio_view==AUX&&source_known&&selected_source==PANEL_AUDIO_AUX;
+    lv_obj_t *status=card(screen,24,92,432,180);
+    lv_obj_t *symbol=label(status,LV_SYMBOL_AUDIO,0,19,432,&lv_font_montserrat_20,ACCENT);
+    lv_obj_set_style_text_align(symbol,LV_TEXT_ALIGN_CENTER,0);
+    lv_obj_t *title=label(status,active?"AUX 已启用":"AUX 音源",20,60,392,font_title,active?ACCENT:TEXT);
+    lv_obj_set_style_text_align(title,LV_TEXT_ALIGN_CENTER,0);
+    lv_obj_t *hint=label(status,"连接音频线后，在外部设备播放",20,109,392,font_small,MUTED);
+    lv_obj_set_style_text_align(hint,LV_TEXT_ALIGN_CENTER,0);
+    hint=label(status,"本机无法检测线缆或播放状态",20,142,392,font_small,MUTED);
+    lv_obj_set_style_text_align(hint,LV_TEXT_ALIGN_CENTER,0);
+    if(active) {
+        audio_volume_row(screen,294);
+    } else button(screen,"启用 AUX",24,290,432,70,true,retry_source,NULL);
+    if(audio_message) label(screen,audio_message,24,370,432,font_small,MUTED);
+    dock(screen,TAB_LIBRARY);
 }
 
 /* Query regularly while visible; pending AVRCP state is reconciled at a
@@ -409,7 +417,7 @@ static void aux_page(lv_obj_t *screen)
 static void audio_poll_ui(void)
 {
     uint64_t now = milliseconds();
-    bool visible = page == BLUETOOTH ||
+    bool visible = page == BLUETOOTH || page == BT_MANAGE ||
         (active_audio_view == BLUETOOTH && (page == HOME || page == LOCKED));
     if (bt_job != BT_JOB_NONE) {
         panel_audio_bt_result_t result;
@@ -422,9 +430,12 @@ static void audio_poll_ui(void)
             enum bt_job_kind kind = bt_job;
             bt_job = BT_JOB_NONE;
             if (done > 0) {
-                if (bt_known != result.status_ok ||
-                    (result.status_ok && memcmp(&bt_state, &result.state, sizeof(bt_state))))
-                    bt_feedback_dirty = true;
+                panel_audio_state_t before=bt_state, after=result.state;
+                before.position_ms=after.position_ms=0;
+                before.position_known=after.position_known=false;
+                if (bt_known!=result.status_ok ||
+                    (result.status_ok && memcmp(&before,&after,sizeof(before))))
+                    bt_feedback_dirty=true;
                 bt_known = result.status_ok;
                 if (bt_known) bt_state = result.state;
                 if (bt_transport_pending() && bt_known &&

@@ -285,7 +285,28 @@ static bool quoted(const char *line, char *out, size_t size)
  * another saved phone); Track is an a{sv} nested dictionary. */
 typedef struct {
     char path[128], title[160], artist[160], status[24];
+    bool position_known, duration_known;
+    uint32_t position_ms, duration_ms;
 } bt_player_t;
+
+/* Position/Duration are optional AVRCP metadata. UINT32_MAX is BlueZ's
+ * end/unknown marker, not a valid progress value. */
+static bool bt_milliseconds(const char *p, uint32_t *value)
+{
+    const char prefix[] = "variant uint32 ";
+    if (strncmp(p, prefix, sizeof(prefix)-1)) return false;
+    p += sizeof(prefix)-1;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (unsigned)(*p++ - '0');
+        if (n >= UINT32_MAX) return false;
+    }
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+    if (*p) return false;
+    *value = (uint32_t)n;
+    return true;
+}
 
 typedef struct {
     char alias[96], player[128];
@@ -371,9 +392,13 @@ static bool read_bt_state(FILE *f, panel_audio_state_t *state)
             } else if (interface == PLAYER1 && player) {
                 if (indent == 21 && !strcmp(field, "Status"))
                     quoted(p, player->status, sizeof(player->status));
+                else if (indent == 21 && !strcmp(field, "Position"))
+                    player->position_known = bt_milliseconds(p, &player->position_ms);
                 else if (indent > 21 && !strcmp(field, "Track")) {
                     if (!strcmp(track_field, "Title")) quoted(p, player->title, sizeof(player->title));
                     else if (!strcmp(track_field, "Artist")) quoted(p, player->artist, sizeof(player->artist));
+                    else if (!strcmp(track_field, "Duration"))
+                        player->duration_known = bt_milliseconds(p, &player->duration_ms) && player->duration_ms > 0;
                 }
             }
         }
@@ -394,6 +419,8 @@ static bool read_bt_state(FILE *f, panel_audio_state_t *state)
         snprintf(state->artist, sizeof(state->artist), "%s", p->artist);
         snprintf(state->status, sizeof(state->status), "%s", p->status);
         snprintf(state->playback_status, sizeof(state->playback_status), "%s", p->status);
+        state->position_known = p->position_known; state->position_ms = p->position_ms;
+        state->duration_known = p->duration_known; state->duration_ms = p->duration_ms;
         if (!strcmp(p->status, "playing")) break;
     }
     return adapter_found;
@@ -505,6 +532,26 @@ bool panel_audio_pairing(bool enabled)
     bool visible = call(DBUS ADAPTER "org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 string:Discoverable variant:boolean:false 2>/dev/null");
     bool pairable = call(DBUS ADAPTER "org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 string:Pairable variant:boolean:false 2>/dev/null");
     return visible && pairable;
+}
+
+bool panel_audio_bt_power(bool enabled)
+{
+    panel_audio_state_t state;
+    if (!panel_audio_status(&state)) return false;
+    if (!enabled) {
+        /* No pairing window may survive leaving the Bluetooth audio source. */
+        if (state.powered && !panel_audio_pairing(false)) return false;
+        if (!state.powered) unlink(BT_PAIR_WINDOW);
+    }
+    if (state.powered == enabled && (enabled || state.connected == 0)) return true;
+    const char *command = enabled
+      ? DBUS ADAPTER "org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 string:Powered variant:boolean:true 2>/dev/null"
+      : DBUS ADAPTER "org.freedesktop.DBus.Properties.Set string:org.bluez.Adapter1 string:Powered variant:boolean:false 2>/dev/null";
+    if (!call(command)) return false;
+    /* Do not trust the D-Bus reply alone. A disabled adapter cannot accept
+     * a phone reconnect while other sources own the digital output. */
+    return panel_audio_status(&state) && state.powered == enabled &&
+           (enabled || state.connected == 0);
 }
 
 bool panel_audio_pairing_open(const panel_audio_state_t *state)

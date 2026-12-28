@@ -1,16 +1,19 @@
 # 右转 YZ61 面板改造 Skill
 
-精装房交付的背景音乐面板也可以换个首页。这套 Skill 帮 Agent 在**右转 YZ61 V3.2** 上构建新版界面，保留开机时的原厂入口，并可让面板直接扫码登录网易云音乐，浏览歌单和在线播放。
+精装房交付的背景音乐面板可以换成四页音乐控制系统。这套 Skill 帮 Agent 在**右转 YZ61 V3.2** 上构建新版界面，保留开机时的原厂入口。支持蓝牙、TF 卡、AUX、Wi-Fi 和可选的网易云账户与歌单。
 
-| 开机选择 | 新版首页 |
+| 正在播放 | 曲库与音源 |
 | --- | --- |
-| ![实机开机选择界面](assets/screenshots/boot-choice.png) | ![实机新版首页](assets/screenshots/home.png) |
-| **音源选择** | **声音与显示** |
-| ![实机音源选择界面](assets/screenshots/sources.png) | ![实机声音与显示界面](assets/screenshots/sound-display.png) |
+| ![实机播放主页](assets/screenshots/home.png) | ![实机曲库与音源](assets/screenshots/sources.png) |
+| **音频设置** | **系统设置** |
+| ![实机音频设置](assets/screenshots/audio.png) | ![实机系统设置](assets/screenshots/settings.png) |
+
+- 四个底部标签，播放中可返回原歌单，浏览不会中断当前音源。播放页提供当前曲目封面、可用进度及音量控制；TF 卡支持定位、顺序及循环模式（实际插卡听音仍待验收）。
+- 启用新音源才进行互斥交接；蓝牙配对记录保留。锁屏可显示时钟和播放控制。[开机选择界面](assets/screenshots/boot-choice.png) 保留原厂回退入口。
 
 ## 让 Agent 帮你做
 
-1. 确认设备是 **YZ61 V3.2、君正 X1830**。准备一条支持数据传输的 Micro-USB 线和一台能运行 Agent 的电脑。当前随仓库提供的构建路线已在 Apple Silicon Mac 环境验证。
+1. 确认设备是 **YZ61 V3.2、君正 X1830**。准备一条支持数据传输的 Micro-USB 线和一台能运行 Agent 的电脑。目前常驻安装工具仅支持 Apple Silicon（M 系列芯片）Mac；Windows 和 Intel Mac 用户请先不要按此流程安装。
 2. 在 Agent 中打开本仓库，或让它先运行 `git clone https://github.com/frmachao/yz61-panel-skill.git`。把 [PROMPT.md](PROMPT.md) 的提示发给 Agent。Codex 用户也可以把整个仓库放进 `~/.codex/skills/yz61-panel-skill`，然后调用 `$yz61-panel-skill`。
 3. Agent 会核对设备、备份原厂启动脚本，按你选的范围预览或安装。网易云登录用你自己的手机扫码。如果安装后想恢复，Agent 可以通过 USB ADB 恢复原厂启动。
 
