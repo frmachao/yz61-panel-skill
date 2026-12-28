@@ -4,9 +4,9 @@
 
 | 正在播放 | 曲库与音源 |
 | --- | --- |
-| ![实机播放主页](assets/screenshots/v2/home.png) | ![实机曲库与音源](assets/screenshots/v2/sources.png) |
+| ![实机播放主页](assets/screenshots/v2/player.png) | ![实机曲库与音源](assets/screenshots/v2/sources.png) |
 | **音频设置** | **系统设置** |
-| ![实机音频设置](assets/screenshots/v2/audio.png) | ![实机系统设置](assets/screenshots/v2/settings.png) |
+| ![实机音频设置](assets/screenshots/v2/audio-volume.png) | ![实机系统设置](assets/screenshots/v2/settings.png) |
 
 - 四个底部标签，播放中可返回原歌单，浏览不会中断当前音源。播放页提供当前曲目封面、可用进度及音量控制；TF 卡支持定位、顺序及循环模式（实际插卡听音仍待验收）。
 - 启用新音源才进行互斥交接；蓝牙配对记录保留。锁屏可显示时钟和播放控制。[开机选择界面](assets/screenshots/boot-choice.png) 保留原厂回退入口。

@@ -372,7 +372,7 @@ static void bluetooth_page(lv_obj_t *screen)
     lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0); lv_obj_center(icon);
     label(player,bluetooth_connection_detail(),86,15,330,font_small,ACCENT);
     bool connected=bt_known&&bt_state.connected&&bt_state.paired;
-    label(player,connected&&bt_is_playing()?"正在播放":"蓝牙音源",86,42,330,font_small,MUTED);
+    label(player,"蓝牙音源",86,42,330,font_small,MUTED);
     label(player,connected&&*bt_state.title?bt_state.title:connected?"已连接":"未连接",20,78,392,font_title,TEXT);
     label(player,audio_message?audio_message:*bt_state.artist?bt_state.artist:
           connected?"请在手机上选择音乐":"先连接手机",20,125,392,font_small,MUTED);

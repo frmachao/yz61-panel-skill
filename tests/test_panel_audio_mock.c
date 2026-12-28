@@ -158,6 +158,11 @@ static void test_bt_power_gate(void)
 static void test_amp(void)
 {
     assert(panel_audio_volume() == -1);
+    /* Cold boot must never show a made-up volume after a failed I2C write. */
+    fail_bus = true;
+    assert(!panel_audio_initialize() && panel_audio_get_volume() == -1);
+    assert(mute_value == '0');
+    fail_bus = false;
     assert(panel_audio_initialize());
     const uint8_t init[] = {0xc0,0xa0,0xe0,0x60,0x70,0x61,0x71,0x80,0x19,0x48,0x6e,0x7e,0x1a};
     assert(write_count == sizeof(init) && !memcmp(writes, init, sizeof(init)));

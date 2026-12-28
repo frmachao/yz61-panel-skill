@@ -541,13 +541,12 @@ static playback_view playback_now(void)
             const char *state_text = field(playback, "message", "状态未知");
             if (!strcmp(status, "resolving")) state_text = "正在获取播放地址";
             else if (!strcmp(status, "buffering")) state_text = "正在缓冲";
-            else if (!strcmp(status, "playing")) state_text = "正在播放";
-            else if (!strcmp(status, "paused")) state_text = "已暂停";
+            else if (!strcmp(status, "playing") || !strcmp(status, "paused")) state_text = "";
             else if (!strcmp(status, "error"))
                 state_text = field(playback, "message", "无法播放");
             const char *artist = field(playback, "artist", "");
-            if (*artist) snprintf(online_detail, sizeof(online_detail), "%s · %s", artist, state_text);
-            else snprintf(online_detail, sizeof(online_detail), "%s", state_text);
+            if (*artist && *state_text) snprintf(online_detail, sizeof(online_detail), "%s · %s", artist, state_text);
+            else snprintf(online_detail, sizeof(online_detail), "%s", *artist ? artist : state_text);
             info.visible = true;
             info.title = field(playback, "title", "网易云音乐");
             info.detail = online_detail;
@@ -559,8 +558,7 @@ static playback_view playback_now(void)
         }
     } else if (active_audio_view == LOCAL && local_index() >= 0) {
         info.title = local_title(local_index());
-        info.detail = local_error() ? "无法播放此文件" : local_paused() ? "TF 卡 · 已暂停" :
-            local_active() ? "TF 卡 · 正在播放" : "TF 卡 · 已停止";
+        info.detail = local_error() ? "无法播放此文件" : "";
         info.visible = info.controls = true;
         info.playing = local_active() && !local_paused();
     } else if (active_audio_view == BLUETOOTH) {
@@ -1036,7 +1034,7 @@ static void refresh_progress(void)
     bool known=player_position(&pos,&duration);
     char a[24],b[24],line[112];
     time_text(a,sizeof(a),pos); time_text(b,sizeof(b),duration);
-    if (known) snprintf(line,sizeof(line),"%s / %s%s",a,b,progress_seekable?"":" · 只读");
+    if (known) snprintf(line,sizeof(line),"%s / %s",a,b);
     else if (duration>0) snprintf(line,sizeof(line),"进度不可用 · 总时长 %s",b);
     else snprintf(line,sizeof(line),"当前音源未提供播放进度");
     lv_label_set_text(progress_caption,line);
@@ -1710,6 +1708,11 @@ int main(int argc, char **argv)
     ((lv_font_t *)font_body)->fallback = &lv_font_montserrat_20;
     ((lv_font_t *)font_title)->fallback = &lv_font_montserrat_20;
     state = cJSON_CreateObject();
+    /* The managed UI owns the amplifier even before an audio source is
+     * selected. Complete the actual cold-start writes before showing volume.
+     * Never touch the amplifier in the chooser or a factory UI preview. */
+    if (cold_audio_pending && page == HOME && !audio_ensure_initialized())
+        fprintf(stderr, "Amplifier startup initialization failed; retry on explicit audio control\n");
     render();
     if (page == BOOT_CHOICE) boot_deadline = milliseconds() + BOOT_CHOICE_SECONDS * 1000;
     update_state(NULL);
