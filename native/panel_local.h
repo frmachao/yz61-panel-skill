@@ -3,8 +3,6 @@
 
 #include <stdbool.h>
 
-int panel_volume(void);
-int panel_set_volume(int delta);
 int panel_brightness(void);
 int panel_set_brightness(int delta, int *brightness_before);
 void panel_restore_brightness(int brightness_before);

@@ -6,8 +6,11 @@
 #include "panel_settings.h"
 #include "panel_touch.h"
 #include "panel_playlist_cover.h"
+#include "panel_pull_refresh.h"
+#include "panel_track_page.h"
 #include "panel_source.h"
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,12 +24,12 @@
 #define STATE_PATH "/tmp/panel-client/state.json"
 #define EVENT_PATH "/tmp/panel-client/event.json"
 
-#define BG 0x111315
-#define SURFACE 0x202327
-#define SECONDARY 0x30353b
+#define BG 0x101617
+#define SURFACE 0x20292a
+#define SECONDARY 0x344143
 #define TEXT 0xf5f6f7
 #define MUTED 0xb0b6bc
-#define ACCENT 0xb7e6d1
+#define ACCENT 0xa5d8c8
 #define ON_ACCENT 0x11251e
 #define PRESSED 0x42494f
 
@@ -61,6 +64,9 @@ static int login_return = PLAYLISTS;
 static char requested_playlist[512];
 static uint64_t playlist_deadline;
 static lv_obj_t *playlist_status;
+static bool playlist_refreshing;
+static bool playlist_refresh_queued;
+static panel_pull_refresh_t playlist_pull;
 static const char network_provider[] = "netease";
 static const char *network_error;
 static uint64_t pending_event_id, pending_event_deadline;
@@ -135,6 +141,7 @@ static bool emit(const char *action, const char *resource)
     /* Only the backend protocol's deliberate operations; no generic command. */
     if (strcmp(action, "provider") && strcmp(action, "login") &&
         strcmp(action, "logout") && strcmp(action, "playlist") &&
+        strcmp(action, "playlist_more") && strcmp(action, "playlist_prev") &&
         strcmp(action, "play") && strcmp(action, "toggle") &&
         strcmp(action, "next") && strcmp(action, "previous") &&
         strcmp(action, "stop")) return false;
@@ -626,31 +633,32 @@ static void lock_volume(lv_event_t *event)
     render();
 }
 
-static void playback_buttons(lv_obj_t *parent, int y, const playback_view *info)
+static void playback_buttons(lv_obj_t *parent, int y, int height, const playback_view *info)
 {
     if (info->controls) {
         bool pending = (active_audio_view == BLUETOOTH && bt_transport_pending()) ||
                        (active_audio_view == ONLINE && pending_event_id != 0);
-        lv_obj_t *prev = button(parent, LV_SYMBOL_PREV, 20, y, 94, 64, false, audio_transport, "previous");
+        lv_obj_t *prev = button(parent, LV_SYMBOL_PREV, 20, y, 94, height, false, audio_transport, "previous");
         lv_obj_t *toggle = button(parent, pending ? "等待确认" :
-               info->playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, 128, y, 176, 64,
+               info->playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, 128, y, 176, height,
                !pending, audio_transport, "toggle");
-        lv_obj_t *next = button(parent, LV_SYMBOL_NEXT, 318, y, 94, 64, false, audio_transport, "next");
+        lv_obj_t *next = button(parent, LV_SYMBOL_NEXT, 318, y, 94, height, false, audio_transport, "next");
         if (pending) {
             lv_obj_add_state(prev, LV_STATE_DISABLED);
             lv_obj_add_state(toggle, LV_STATE_DISABLED);
             lv_obj_add_state(next, LV_STATE_DISABLED);
         }
     } else if (info->aux && source_known) {
-        button(parent, "−", 20, y, 94, 64, false, lock_volume, (void *)(intptr_t)-1);
-        button(parent, panel_audio_muted()==1 ? "取消静音" : "静音", 128, y, 176, 64,
+        button(parent, "−", 20, y, 94, height, false, lock_volume, (void *)(intptr_t)-1);
+        button(parent, panel_audio_muted()==1 ? "取消静音" : "静音", 128, y, 176, height,
                false, audio_mute_click, NULL);
-        button(parent, "+", 318, y, 94, 64, false, lock_volume, (void *)(intptr_t)1);
+        button(parent, "+", 318, y, 94, height, false, lock_volume, (void *)(intptr_t)1);
     }
 }
 
 static void choose_playlist(lv_event_t *event)
 {
+    if ((playlist_refreshing && pending_event_id) || playlist_refresh_queued || playlist_pull.from_top) return;
     const char *identifier = lv_event_get_user_data(event);
     const cJSON *selected = cJSON_GetObjectItemCaseSensitive(network_state(), "selected_playlist");
     if (strcmp(identifier, field(selected, "id", "")) == 0) {
@@ -664,7 +672,7 @@ static void choose_playlist(lv_event_t *event)
     if (!emit("playlist", identifier)) { render(); return; }
     snprintf(requested_playlist, sizeof(requested_playlist), "%s", identifier);
     playlist_deadline = milliseconds() + 15000;
-    if (playlist_status) lv_label_set_text(playlist_status, "正在加载曲目…");
+    if (playlist_status) { lv_label_set_text(playlist_status, "正在加载曲目…"); lv_obj_remove_flag(playlist_status, LV_OBJ_FLAG_HIDDEN); }
 }
 
 static void retry_network(lv_event_t *event)
@@ -694,23 +702,63 @@ static void choose_track(lv_event_t *event)
     render();
 }
 
+static int json_number(const cJSON *object,const char *name,int fallback)
+{
+    const cJSON *v=cJSON_GetObjectItemCaseSensitive(object,name);
+    return cJSON_IsNumber(v) ? v->valueint : fallback;
+}
+
+static panel_track_page track_page_view(const cJSON *snapshot)
+{
+    const cJSON *selected=cJSON_GetObjectItemCaseSensitive(snapshot,"selected_playlist");
+    const cJSON *items=cJSON_GetObjectItemCaseSensitive(snapshot,"tracks");
+    return panel_track_page_view(json_number(snapshot,"track_offset",0),
+        cJSON_GetArraySize(items),json_number(snapshot,"tracks_total",json_number(selected,"count",0)),
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"tracks_has_previous")),
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(snapshot,"tracks_has_more")));
+}
+
+static void change_track_page(lv_event_t *event)
+{
+    if(pending_event_id) return;
+    bool next=(intptr_t)lv_event_get_user_data(event)>0;
+    const cJSON *snapshot=network_state();
+    const cJSON *selected=cJSON_GetObjectItemCaseSensitive(snapshot,"selected_playlist");
+    const char *id=field(selected,"id","");
+    panel_track_page p=track_page_view(snapshot);
+    if(!*id || (next?!p.more:!p.previous)) return;
+    if(emit(next?"playlist_more":"playlist_prev",id)) {
+        /* Keep the old page until a matching state replacement arrives. */
+        network_error=NULL;
+    }
+    render();
+}
+
 static void tracks(lv_obj_t *screen)
 {
     const cJSON *snapshot = network_state();
     const cJSON *selected = cJSON_GetObjectItemCaseSensitive(snapshot, "selected_playlist");
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(snapshot, "tracks");
     const cJSON *playback = cJSON_GetObjectItemCaseSensitive(snapshot, "playback");
-    int count = cJSON_GetArraySize(items);
+    panel_track_page p=track_page_view(snapshot);
+    int count=p.loaded;
     const char *playback_status = field(playback, "status", "idle");
-    heading(screen, field(selected, "name", "歌单"), PLAYLISTS);
-    char summary[64];
-    if (count > 0) snprintf(summary, sizeof(summary), "%d 首 · 轻触播放", count);
-    else snprintf(summary, sizeof(summary), "这份歌单没有曲目");
-    const char *message = network_error ? network_error : summary;
-    if (!network_error && playback && !strcmp(playback_status, "error"))
-        message = field(playback, "message", "无法播放");
-    label(screen, message, 24, 83, 432, font_small, MUTED);
-    lv_obj_t *list = list_area(screen, 116);
+    button(screen, LV_SYMBOL_LEFT, 24, 20, 60, 58, false, navigate, (void *)(intptr_t)PLAYLISTS);
+    bool paged=panel_track_page_paged(p);
+    label(screen,field(selected,"name","歌单"),100,28,paged?220:356,font_title,TEXT);
+    if(paged) {
+        char summary[48]; panel_track_page_range(p,summary,sizeof(summary));
+        lv_obj_t *number=label(screen,summary,324,34,132,font_small,MUTED);
+        lv_obj_set_style_text_align(number,LV_TEXT_ALIGN_RIGHT,0);
+    }
+    const char *message = network_error;
+    if (!message && playback && !strcmp(playback_status,"error"))
+        message=field(playback,"message","无法播放");
+    if(message) label(screen,message,24,83,432,font_small,MUTED);
+    int list_y=message?116:84;
+    lv_obj_t *list=list_area(screen,list_y);
+    if(paged) lv_obj_set_height(list,344-list_y);
+    if(!count) label(list,"这份歌单没有曲目",0,20,432,font_body,MUTED);
     for (int index = 0; index < count; ++index) {
         const cJSON *item = cJSON_GetArrayItem(items, index);
         const char *identifier = field(item, "id", "");
@@ -722,6 +770,12 @@ static void tracks(lv_obj_t *screen)
             lv_obj_t *title = lv_obj_get_child(row, 0);
             if (title) lv_obj_set_style_text_color(title, color(ACCENT), 0);
         }
+    }
+    if(paged) {
+        lv_obj_t *prev=button(screen,"上一页",24,347,208,58,false,change_track_page,(void *)(intptr_t)-1);
+        lv_obj_t *next=button(screen,"下一页",248,347,208,58,false,change_track_page,(void *)(intptr_t)1);
+        if(!p.previous || pending_event_id) lv_obj_add_state(prev,LV_STATE_DISABLED);
+        if(!p.more || pending_event_id) lv_obj_add_state(next,LV_STATE_DISABLED);
     }
     restore_scroll(list,TRACKS);
     dock(screen,TAB_LIBRARY);
@@ -759,7 +813,6 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
     lv_obj_t *placeholder = label(cover, LV_SYMBOL_AUDIO, 0, 0, 50, &lv_font_montserrat_20, ACCENT);
     lv_obj_set_style_text_align(placeholder, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(placeholder);
-    bool has_cover = false;
     const char *path = field(item, "cover_file", "");
     int w, h;
     if (playlist_cover_dimensions(path, &w, &h)) {
@@ -777,7 +830,6 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
                 lv_image_set_inner_align(image, LV_IMAGE_ALIGN_STRETCH);
                 lv_obj_center(image);
                 lv_obj_remove_flag(image, LV_OBJ_FLAG_CLICKABLE);
-                has_cover = true;
             } else lv_obj_delete(image);
         }
     }
@@ -787,10 +839,10 @@ static void playlist_card(lv_obj_t *list, const cJSON *item, int index)
     const cJSON *size = cJSON_GetObjectItemCaseSensitive(item, "count");
     char detail[96];
     const char *tag = daily ? "每日推荐" : "歌单";
-    if (cJSON_IsNumber(size) && size->valueint > 0)
-        snprintf(detail, sizeof(detail), "%s · %d 首%s", tag, size->valueint,
-                 has_cover ? "" : " · 暂无封面");
-    else snprintf(detail, sizeof(detail), "%s%s", tag, has_cover ? "" : " · 暂无封面");
+    const cJSON *count_known=cJSON_GetObjectItemCaseSensitive(item,"count_known");
+    if (!cJSON_IsFalse(count_known) && cJSON_IsNumber(size) && size->valueint > 0)
+        snprintf(detail, sizeof(detail), "%s · %d 首", tag, size->valueint);
+    else snprintf(detail, sizeof(detail), "%s", tag);
     label(row, detail, 72, 38, 326, font_small, daily ? ACCENT : MUTED);
     if (*id) {
         label(row, LV_SYMBOL_RIGHT, 400, 24, 24, &lv_font_montserrat_20, MUTED);
@@ -809,9 +861,78 @@ static void resume_login(lv_event_t *event)
     login_return=PLAYLISTS; go(LOGIN);
 }
 
+static void refresh_playlists(void *unused)
+{
+    (void)unused;
+    playlist_refresh_queued = false;
+    if (page != PLAYLISTS || pending_event_id ||
+        strcmp(field(network_state(), "status", ""), "logged_in")) return;
+    if (emit("provider", network_provider)) {
+        playlist_refreshing = true;
+        requested_playlist[0] = 0;
+    }
+    render();
+}
+
+/* LVGL's elastic scroll can finish without a list SCROLL_END after
+ * release/reset. Consume the armed gesture at the physical input release
+ * or SCROLL_THROW_BEGIN, and use the main-loop pointer state as fallback. */
+static void playlist_pull_finish(void)
+{
+    bool tracked = playlist_pull.from_top;
+    bool trigger = panel_pull_end(&playlist_pull);
+    if (!tracked || page != PLAYLISTS || screen_blank || panel_off) return;
+    if (!pending_event_id && playlist_status) lv_obj_add_flag(playlist_status, LV_OBJ_FLAG_HIDDEN);
+    if (trigger && !pending_event_id && !playlist_refresh_queued) {
+        playlist_refresh_queued = true;
+        if (lv_async_call(refresh_playlists, NULL) != LV_RESULT_OK) playlist_refresh_queued = false;
+    }
+}
+
+static void playlist_pointer_released(lv_event_t *event)
+{
+    (void)event;
+    playlist_pull_finish();
+}
+
+static void playlist_pull_poll(void)
+{
+    if (!playlist_pull.from_top) return;
+    if (page != PLAYLISTS || screen_blank || panel_off) {
+        (void)panel_pull_end(&playlist_pull);
+        return;
+    }
+    for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev))
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER &&
+            lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) return;
+    playlist_pull_finish();
+}
+
+static void playlist_pull_event(lv_event_t *event)
+{
+    lv_obj_t *list = lv_event_get_target(event);
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_indev_t *indev = lv_indev_active();
+    bool pressed = indev && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED;
+    int y = lv_obj_get_scroll_y(list);
+    if (code == LV_EVENT_SCROLL_BEGIN) {
+        panel_pull_begin(&playlist_pull, y, pressed && !pending_event_id && !playlist_refresh_queued);
+    } else if (code == LV_EVENT_SCROLL && playlist_status) {
+        if (panel_pull_update(&playlist_pull, y, pressed)) {
+            lv_label_set_text(playlist_status, playlist_pull.armed ? "松开刷新" : "下拉刷新");
+            lv_obj_remove_flag(playlist_status, LV_OBJ_FLAG_HIDDEN);
+        } else if (pressed && playlist_pull.from_top && !pending_event_id) {
+            lv_obj_add_flag(playlist_status, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (code == LV_EVENT_SCROLL_THROW_BEGIN || (code == LV_EVENT_SCROLL_END && !pressed)) {
+        playlist_pull_finish();
+    }
+}
+
 static void playlists(lv_obj_t *screen)
 {
-    heading(screen, network_title(), SOURCES);
+    button(screen, LV_SYMBOL_LEFT, 24, 20, 60, 58, false, navigate, (void *)(intptr_t)SOURCES);
+    label(screen, network_title(), 100, 28, 356, font_title, TEXT);
     const cJSON *snapshot = network_state();
     const char *status = field(snapshot, "status", "");
     bool signed_in = !strcmp(status, "logged_in");
@@ -834,17 +955,35 @@ static void playlists(lv_obj_t *screen)
         dock(screen,TAB_LIBRARY);
         return;
     }
-    char account[256];
-    snprintf(account, sizeof(account), "%s · 轻触歌单", field(snapshot, "nickname", "已登录"));
-    const char *caption = network_error ? network_error : *requested_playlist ? "正在加载曲目…" : account;
-    playlist_status = label(screen, caption, 24, 83, 432, font_small, MUTED);
-    lv_obj_t *list = list_area(screen, 116);
+    const char *message = field(snapshot, "message", "");
+    const char *caption = network_error ? network_error : (playlist_refreshing && pending_event_id) ? "正在刷新歌单…" :
+        *requested_playlist ? "正在加载曲目…" : *message ? message : NULL;
+    lv_obj_t *list = list_area(screen, caption ? 116 : 84);
     const cJSON *items = cJSON_GetObjectItemCaseSensitive(snapshot, "playlists");
     int count = cJSON_GetArraySize(items);
     if (!count) label(list, field(snapshot, "message", "暂无歌单"), 0, 20, 432, font_body, MUTED);
     for (int index = 0; index < count; ++index)
         playlist_card(list, cJSON_GetArrayItem(items, index), index);
+    /* Even an empty or short library needs 1 px of vertical extent so LVGL
+     * recognises a downward elastic drag, without a visible extra row. */
+    lv_obj_update_layout(list);
+    if (lv_obj_get_scroll_bottom(list) <= 0) {
+        lv_obj_t *extent = lv_obj_create(list);
+        lv_obj_remove_style_all(extent);
+        lv_obj_set_pos(extent, 0, lv_obj_get_height(list));
+        lv_obj_set_size(extent, 1, 1);
+        lv_obj_remove_flag(extent, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    }
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    playlist_pull = (panel_pull_refresh_t){0};
+    playlist_status = label(screen, caption ? caption : "", 24, 83, 432, font_small, MUTED);
+    lv_obj_set_style_text_align(playlist_status, LV_TEXT_ALIGN_CENTER, 0);
+    if (!caption) lv_obj_add_flag(playlist_status, LV_OBJ_FLAG_HIDDEN);
     restore_scroll(list, PLAYLISTS);
+    lv_obj_add_event_cb(list, playlist_pull_event, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(list, playlist_pull_event, LV_EVENT_SCROLL, NULL);
+    lv_obj_add_event_cb(list, playlist_pull_event, LV_EVENT_SCROLL_THROW_BEGIN, NULL);
+    lv_obj_add_event_cb(list, playlist_pull_event, LV_EVENT_SCROLL_END, NULL);
     dock(screen,TAB_LIBRARY);
 }
 
@@ -883,22 +1022,39 @@ static void local_library(lv_obj_t *screen)
     dock(screen,TAB_LIBRARY);
 }
 
+static void thin_divider(lv_obj_t *screen,int y)
+{
+    lv_obj_t *line=card(screen,0,y,480,1);
+    lv_obj_set_style_radius(line,0,0);
+    lv_obj_set_style_bg_color(line,color(SECONDARY),0);
+    lv_obj_remove_flag(line,LV_OBJ_FLAG_CLICKABLE);
+}
+
 static void dock(lv_obj_t *screen, enum panel_tab active)
 {
     static const char *names[] = {"播放","曲库","音频","设置"};
-    static const char *icons[] = {LV_SYMBOL_AUDIO,LV_SYMBOL_LIST,LV_SYMBOL_VOLUME_MID,LV_SYMBOL_SETTINGS};
+    static const char *icons[] = {LV_SYMBOL_PLAY,LV_SYMBOL_AUDIO,LV_SYMBOL_VOLUME_MID,LV_SYMBOL_SETTINGS};
     lv_obj_t *bar=card(screen,0,410,480,70);
     lv_obj_set_style_radius(bar,0,0);
+    lv_obj_set_style_bg_color(bar,color(BG),0);
+    thin_divider(screen,409);
     for (int i=0;i<4;i++) {
-        lv_obj_t *item=card(bar,8+i*118,4,110,62);
+        lv_obj_t *item=card(bar,i*120,0,120,70);
         lv_obj_add_flag(item,LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_radius(item,14,0);
-        lv_obj_set_style_bg_color(item,color(i==(int)active?SECONDARY:SURFACE),0);
+        lv_obj_set_style_bg_opa(item,LV_OPA_TRANSP,0);
+        lv_obj_set_style_bg_opa(item,LV_OPA_COVER,LV_STATE_PRESSED);
         lv_obj_set_style_bg_color(item,color(PRESSED),LV_STATE_PRESSED);
-        lv_obj_t *icon=label(item,icons[i],0,6,110,&lv_font_montserrat_20,i==(int)active?ACCENT:MUTED);
+        uint32_t ink=i==(int)active?ACCENT:TEXT;
+        lv_obj_t *icon=label(item,icons[i],0,8,120,&lv_font_montserrat_20,ink);
         lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0);
-        lv_obj_t *caption=label(item,names[i],0,30,110,font_small,i==(int)active?ACCENT:TEXT);
+        lv_obj_t *caption=label(item,names[i],0,35,120,font_small,ink);
         lv_obj_set_style_text_align(caption,LV_TEXT_ALIGN_CENTER,0);
+        if(i==(int)active) {
+            lv_obj_t *indicator=card(item,49,62,22,4);
+            lv_obj_set_style_radius(indicator,2,0);
+            lv_obj_set_style_bg_color(indicator,color(ACCENT),0);
+            lv_obj_remove_flag(indicator,LV_OBJ_FLAG_CLICKABLE);
+        }
         lv_obj_add_event_cb(item,tab_click,LV_EVENT_CLICKED,(void *)(intptr_t)i);
     }
 }
@@ -957,6 +1113,8 @@ static void open_current_list(lv_event_t *event)
     go(PLAYLISTS);
 }
 
+enum { PLAYER_COVER_SIZE = 174 };
+
 static bool render_cover_file(lv_obj_t *frame,const char *path)
 {
     int w,h;
@@ -969,33 +1127,25 @@ static bool render_cover_file(lv_obj_t *frame,const char *path)
     lv_obj_t *image=lv_image_create(frame);
     lv_image_set_src(image,src);
     if (!lv_image_get_src(image)) { lv_obj_delete(image); return false; }
-    lv_obj_set_size(image,w>=h?128:128*w/h,h>=w?128:128*h/w);
+    lv_obj_set_size(image,w>=h?PLAYER_COVER_SIZE:PLAYER_COVER_SIZE*w/h,
+                    h>=w?PLAYER_COVER_SIZE:PLAYER_COVER_SIZE*h/w);
     lv_image_set_inner_align(image,LV_IMAGE_ALIGN_STRETCH);
     lv_obj_center(image);
     return true;
 }
 
-/* Return the exact artwork kind, no synthetic album art. */
-static const char *player_cover(lv_obj_t *frame)
+/* Only render artwork belonging to the current track. */
+static bool player_cover(lv_obj_t *frame)
 {
-    if (active_audio_view!=ONLINE) return NULL;
+    if (active_audio_view!=ONLINE) return false;
     const cJSON *snapshot=network_state();
     const cJSON *playback=cJSON_GetObjectItemCaseSensitive(snapshot,"playback");
     const char *track_id=field(playback,"track_id","");
-    if (*track_id && !strcmp(track_id,field(snapshot,"current_cover_track_id","")) &&
-        render_cover_file(frame,field(snapshot,"current_cover_file",""))) return "曲目封面";
-    const char *id=current_playlist_id();
-    const cJSON *items=cJSON_GetObjectItemCaseSensitive(snapshot,"playlists");
-    if (!*id) return NULL;
-    for (int i=0;i<cJSON_GetArraySize(items);i++) {
-        const cJSON *item=cJSON_GetArrayItem(items,i);
-        if (!strcmp(field(item,"id",""),id) && render_cover_file(frame,field(item,"cover_file","")))
-            return "歌单封面";
-    }
-    return NULL;
+    return *track_id && !strcmp(track_id,field(snapshot,"current_cover_track_id","")) &&
+           render_cover_file(frame,field(snapshot,"current_cover_file",""));
 }
 
-static lv_obj_t *progress_value, *progress_caption;
+static lv_obj_t *progress_value, *progress_caption, *progress_end_caption;
 static bool progress_seekable;
 
 static bool player_position(int *elapsed,int *duration)
@@ -1027,23 +1177,57 @@ static void time_text(char *out,size_t size,int ms)
 }
 
 static bool progress_received;
+static bool seek_pending;
+static int seek_track, seek_value;
+static uint64_t seek_deadline;
+
+static void seek_preview(lv_event_t *event)
+{
+    lv_obj_t *slider=lv_event_get_target(event);
+    if (!progress_caption || active_audio_view!=LOCAL || !progress_received ||
+        !lv_obj_has_state(slider,LV_STATE_PRESSED)) return;
+    int pos,duration;
+    if(!local_progress(&pos,&duration) || duration<=0) return;
+    int value=lv_slider_get_value(slider);
+    char a[24],b[24],line[80];
+    time_text(a,sizeof(a),(int)((int64_t)duration*value/1000));
+    time_text(b,sizeof(b),duration);
+    snprintf(line,sizeof(line),"%s",a);
+    lv_label_set_text(progress_caption,line);
+    if(progress_end_caption) lv_label_set_text(progress_end_caption,b);
+}
+
 static void refresh_progress(void)
 {
     if(page!=HOME || !progress_caption || !progress_value) return;
     int pos,duration;
     bool known=player_position(&pos,&duration);
+    if (active_audio_view != LOCAL || local_index()!=seek_track) seek_pending=false;
+    if(progress_seekable && lv_obj_has_state(progress_value,LV_STATE_PRESSED)) return;
+    if(seek_pending && !known && milliseconds()<seek_deadline) {
+        lv_label_set_text(progress_caption,"正在定位…");
+        lv_obj_add_state(progress_value,LV_STATE_DISABLED);
+        lv_slider_set_value(progress_value,seek_value,LV_ANIM_OFF);
+        return;
+    }
+    seek_pending=false;
     char a[24],b[24],line[112];
     time_text(a,sizeof(a),pos); time_text(b,sizeof(b),duration);
-    if (known) snprintf(line,sizeof(line),"%s / %s",a,b);
-    else if (duration>0) snprintf(line,sizeof(line),"进度不可用 · 总时长 %s",b);
-    else snprintf(line,sizeof(line),"当前音源未提供播放进度");
+    if (known) snprintf(line,sizeof(line),"%s",a);
+    else snprintf(line,sizeof(line),"--:--");
     lv_label_set_text(progress_caption,line);
+    if(progress_end_caption) lv_label_set_text(progress_end_caption,b);
     if (progress_seekable) {
         if (lv_obj_has_state(progress_value,LV_STATE_PRESSED)) return;
         if(known) lv_obj_remove_state(progress_value,LV_STATE_DISABLED);
         else lv_obj_add_state(progress_value,LV_STATE_DISABLED);
         lv_slider_set_value(progress_value,known?(int32_t)((int64_t)pos*1000/duration):0,LV_ANIM_OFF);
-    } else lv_bar_set_value(progress_value,known?(int32_t)((int64_t)pos*1000/duration):0,LV_ANIM_OFF);
+    } else {
+        /* No synthetic zero-position bar when the source has no time data. */
+        if (known) lv_obj_remove_flag(progress_value,LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(progress_value,LV_OBJ_FLAG_HIDDEN);
+        lv_bar_set_value(progress_value,known?(int32_t)((int64_t)pos*1000/duration):0,LV_ANIM_OFF);
+    }
     progress_received=known;
 }
 
@@ -1053,7 +1237,16 @@ static void seek_local(lv_event_t *event)
     int pos,duration;
     if(!local_progress(&pos,&duration) || duration<=0) return;
     int value=lv_slider_get_value(lv_event_get_target(event));
-    if(!local_seek((int)((int64_t)duration*value/1000))) control_error="当前无法定位";
+    if(!local_seek((int)((int64_t)duration*value/1000))) {
+        control_error="当前无法定位";
+        render();
+        return;
+    }
+    control_error=NULL;
+    seek_pending=true;
+    seek_track=local_index();
+    seek_value=value;
+    seek_deadline=milliseconds()+2500;
     refresh_progress();
 }
 
@@ -1095,68 +1288,234 @@ static lv_obj_t *source_volume_slider(lv_obj_t *parent,int x,int y,int width)
     return slider;
 }
 
+/* Original code-native artwork. Muted concentric tones, record label
+ * and spindle: no external image, album claim, or music asset. */
+static lv_obj_t *art_circle(lv_obj_t *parent,int x,int y,int size,uint32_t fill)
+{
+    lv_obj_t *circle=card(parent,x,y,size,size);
+    lv_obj_set_style_radius(circle,LV_RADIUS_CIRCLE,0);
+    lv_obj_set_style_bg_color(circle,color(fill),0);
+    lv_obj_remove_flag(circle,LV_OBJ_FLAG_CLICKABLE);
+    return circle;
+}
+
+static void player_default_art(lv_obj_t *frame,int size)
+{
+    lv_obj_set_style_bg_color(frame,color(0x263936),0);
+    int disc=size*82/100, at=(size-disc)/2;
+    (void)art_circle(frame,at,at,disc,0x151f23);
+    /* Each ring is transparent except its one-pixel groove. */
+    for(int pct=87;pct>=47;pct-=10) {
+        int diameter=disc*pct/100;
+        lv_obj_t *ring=art_circle(frame,(size-diameter)/2,(size-diameter)/2,diameter,0x151f23);
+        lv_obj_set_style_bg_opa(ring,LV_OPA_TRANSP,0);
+        lv_obj_set_style_border_width(ring,1,0);
+        lv_obj_set_style_border_color(ring,color(0x344c4d),0);
+    }
+    int center=disc*38/100;
+    (void)art_circle(frame,(size-center)/2,(size-center)/2,center,0x8db7aa);
+    int spindle=6;
+    (void)art_circle(frame,(size-spindle)/2,(size-spindle)/2,spindle,0x263936);
+}
+
+static lv_obj_t *center_text(lv_obj_t *screen,const char *text,int y,
+                             const lv_font_t *font,uint32_t ink)
+{
+    lv_obj_t *out=label(screen,text,24,y,432,font,ink);
+    lv_obj_set_style_text_align(out,LV_TEXT_ALIGN_CENTER,0);
+    return out;
+}
+
+static bool player_has_track(const playback_view *info)
+{
+    switch(active_audio_view) {
+    case LOCAL: return local_index()>=0;
+    case ONLINE: {
+        const cJSON *p=cJSON_GetObjectItemCaseSensitive(network_state(),"playback");
+        return *field(p,"track_id","") && strcmp(field(p,"status","idle"),"idle");
+    }
+    case BLUETOOTH: return info->controls;
+    default: return false;
+    }
+}
+
+/* Minimal header and transport glyphs. Full 58px hit targets hide their
+ * containers until pressed; the play button is intentionally the sole fill. */
+static lv_obj_t *glyph_hit(lv_obj_t *screen,const char *symbol,int x,int y,int size,
+                           lv_event_cb_t event,void *data,bool filled)
+{
+    lv_obj_t *hit=button(screen,symbol,x,y,size,size,filled,event,data);
+    lv_obj_set_style_radius(hit,LV_RADIUS_CIRCLE,0);
+    if(!filled) {
+        lv_obj_set_style_bg_opa(hit,LV_OPA_TRANSP,0);
+        lv_obj_set_style_bg_opa(hit,LV_OPA_COVER,LV_STATE_PRESSED);
+    }
+    return hit;
+}
+
+static lv_obj_t *lock_hit(lv_obj_t *screen)
+{
+    lv_obj_t *hit=glyph_hit(screen,"",398,0,58,lock_screen,NULL,false);
+    lv_obj_t *body=card(hit,19,25,20,18);
+    lv_obj_set_style_bg_opa(body,LV_OPA_TRANSP,0);
+    lv_obj_set_style_border_width(body,2,0);
+    lv_obj_set_style_border_color(body,color(TEXT),0);
+    lv_obj_set_style_radius(body,3,0);
+    lv_obj_remove_flag(body,LV_OBJ_FLAG_CLICKABLE);
+    static const lv_point_precise_t shackle[]={{0,12},{0,6},{2,2},{6,0},{10,2},{12,6},{12,12}};
+    lv_obj_t *line=lv_line_create(hit);
+    lv_line_set_points(line,shackle,sizeof(shackle)/sizeof(shackle[0]));
+    lv_obj_set_pos(line,23,14);
+    lv_obj_set_style_line_width(line,2,0); lv_obj_set_style_line_color(line,color(TEXT),0);
+    lv_obj_set_style_line_rounded(line,true,0);
+    lv_obj_remove_flag(line,LV_OBJ_FLAG_CLICKABLE);
+    return hit;
+}
+
+static const char *player_source_symbol(void)
+{
+    switch(active_audio_view) {
+    case ONLINE: return LV_SYMBOL_AUDIO;
+    case LOCAL: return LV_SYMBOL_SD_CARD;
+    case BLUETOOTH: return LV_SYMBOL_BLUETOOTH;
+    case AUX: return LV_SYMBOL_USB;
+    default: return LV_SYMBOL_PLAY;
+    }
+}
+
+static void player_header(lv_obj_t *screen,bool active)
+{
+    label(screen,active?player_source_symbol():LV_SYMBOL_PLAY,24,20,28,&lv_font_montserrat_20,TEXT);
+    label(screen,active?current_source_name():"播放",61,16,268,font_body,TEXT);
+    if(active) glyph_hit(screen,LV_SYMBOL_LIST,330,0,58,open_current_list,NULL,false);
+    lock_hit(screen);
+    thin_divider(screen,58);
+}
+
+/* Decorative original vector waveform: overlapping fine, phase-shifted
+ * closed curves; not an audio signal or external artwork. */
+static void player_wave(lv_obj_t *screen)
+{
+    enum { CURVES=11, POINTS=97 };
+    static lv_point_precise_t points[CURVES][POINTS];
+    static bool ready;
+    if(!ready) {
+        for(int k=0;k<CURVES;k++) for(int i=0;i<POINTS;i++) {
+            double t=6.28318530718*i/(POINTS-1);
+            double p=(double)k*0.20;
+            double radius=56+8*sin(3*t+p);
+            points[k][i].x=(int)(82+1.14*radius*cos(t)+2*cos(p));
+            points[k][i].y=(int)(70+radius*sin(t)+2*sin(p));
+        }
+        ready=true;
+    }
+    for(int k=0;k<CURVES;k++) {
+        lv_obj_t *line=lv_line_create(screen);
+        lv_line_set_points(line,points[k],POINTS);
+        lv_obj_set_pos(line,158,66);
+        lv_obj_set_style_line_width(line,1,0);
+        lv_obj_set_style_line_color(line,color(ACCENT),0);
+        lv_obj_set_style_line_opa(line,LV_OPA_60,0);
+        lv_obj_remove_flag(line,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+    }
+}
+
+static void source_choice(lv_obj_t *screen,const char *symbol,const char *text,int x,int y,
+                          lv_event_cb_t event,void *data)
+{
+    lv_obj_t *choice=card(screen,x,y,207,58);
+    lv_obj_set_style_radius(choice,12,0);
+    lv_obj_set_style_bg_color(choice,color(PRESSED),LV_STATE_PRESSED);
+    lv_obj_add_flag(choice,LV_OBJ_FLAG_CLICKABLE);
+    label(choice,symbol,52,19,26,&lv_font_montserrat_20,TEXT);
+    label(choice,text,87,14,112,font_body,TEXT);
+    lv_obj_add_event_cb(choice,event,LV_EVENT_CLICKED,data);
+}
+
+static void player_empty(lv_obj_t *screen,const playback_view *info)
+{
+    bool aux=active_audio_view==AUX && source_known;
+    player_wave(screen);
+    const char *title=aux?"AUX 已启用":active_audio_view==BLUETOOTH?"蓝牙未连接":"选择音源";
+    if(active_audio_view==BLUETOOTH && !bt_known) title="蓝牙服务不可用";
+    if(active_audio_view==ONLINE && !network_state()) title="网易云未连接";
+    if(control_error) title=control_error;
+    else if(active_audio_view==BLUETOOTH && audio_message) title=audio_message;
+    (void)info;
+    lv_obj_t *text=center_text(screen,title,222,font_body,TEXT);
+    lv_obj_set_height(text,32);
+    source_choice(screen,LV_SYMBOL_AUDIO,"网易云",28,260,choose_provider,"netease");
+    source_choice(screen,LV_SYMBOL_BLUETOOTH,"蓝牙",245,260,navigate,(void *)(intptr_t)BLUETOOTH);
+    source_choice(screen,LV_SYMBOL_SD_CARD,"TF 卡",28,329,navigate,(void *)(intptr_t)LOCAL);
+    source_choice(screen,LV_SYMBOL_USB,"AUX",245,329,navigate,(void *)(intptr_t)AUX);
+}
+
 static void home(lv_obj_t *screen)
 {
     playback_view info=playback_now();
-    label(screen,"播放",24,22,150,font_title,TEXT);
-    button(screen,active_audio_view==ONLINE||active_audio_view==LOCAL?"当前列表":"音源",
-           232,12,144,58,false,open_current_list,NULL);
-    button(screen,"锁屏",388,12,68,58,false,lock_screen,NULL);
-
-    lv_obj_t *cover=card(screen,24,80,132,132);
-    lv_obj_set_style_radius(cover,18,0); lv_obj_set_style_clip_corner(cover,true,0);
-    const char *cover_kind=player_cover(cover);
-    if(!cover_kind) {
-        lv_obj_t *icon=label(cover,active_audio_view==BLUETOOTH?LV_SYMBOL_BLUETOOTH:
-                            active_audio_view==LOCAL?LV_SYMBOL_SD_CARD:LV_SYMBOL_AUDIO,
-                            0,0,132,&lv_font_montserrat_20,ACCENT);
-        lv_obj_set_style_text_align(icon,LV_TEXT_ALIGN_CENTER,0); lv_obj_center(icon);
+    bool has_track=player_has_track(&info);
+    player_header(screen,has_track);
+    if(!has_track) {
+        player_empty(screen,&info);
+        dock(screen,TAB_PLAYER);
+        return;
     }
-    label(screen,cover_kind?cover_kind:"暂无封面",24,216,132,font_small,MUTED);
-    label(screen,current_source_name(),174,81,282,font_small,ACCENT);
-    lv_obj_t *title=label(screen,info.title,174,108,282,font_title,TEXT);
+    lv_obj_t *cover=card(screen,31,80,PLAYER_COVER_SIZE,PLAYER_COVER_SIZE);
+    lv_obj_set_style_radius(cover,4,0); lv_obj_set_style_clip_corner(cover,true,0);
+    if(!player_cover(cover)) player_default_art(cover,PLAYER_COVER_SIZE);
+    lv_obj_t *title=label(screen,info.title,231,113,225,font_title,TEXT);
     lv_obj_set_height(title,76);
     const char *detail=control_error?control_error:info.detail;
-    label(screen,detail,174,187,282,font_small,MUTED);
-    if(active_audio_view==LOCAL) {
+    if(*detail) {
+        lv_obj_t *artist=label(screen,detail,231,190,225,font_body,MUTED);
+        lv_obj_set_height(artist,54);
+    }
+    if(active_audio_view==LOCAL && !*info.detail && !control_error) {
         enum local_repeat_mode mode=local_repeat();
         button(screen,mode==LOCAL_REPEAT_ONE?"单曲":mode==LOCAL_REPEAT_ALL?"循环":"顺序",
-               352,216,104,58,false,repeat_local,NULL);
+               231,197,104,58,false,repeat_local,NULL);
     }
-    progress_caption=label(screen,"",174,216,active_audio_view==LOCAL?166:282,font_small,MUTED);
+    progress_caption=label(screen,"",31,286,225,font_small,MUTED);
+    progress_end_caption=label(screen,"",348,286,101,font_small,MUTED);
+    lv_obj_set_style_text_align(progress_end_caption,LV_TEXT_ALIGN_RIGHT,0);
     progress_seekable=active_audio_view==LOCAL;
     progress_value=progress_seekable?lv_slider_create(screen):lv_bar_create(screen);
-    lv_obj_set_pos(progress_value,24,253);
-    lv_obj_set_size(progress_value,progress_seekable?304:432,8);
+    lv_obj_set_pos(progress_value,31,273);
+    lv_obj_set_size(progress_value,418,6);
     lv_obj_set_style_bg_color(progress_value,color(SECONDARY),LV_PART_MAIN);
     lv_obj_set_style_bg_color(progress_value,color(ACCENT),LV_PART_INDICATOR);
     if(progress_seekable) {
-        lv_obj_set_style_bg_color(progress_value,color(ACCENT),LV_PART_KNOB);
-        lv_obj_set_style_pad_all(progress_value,8,LV_PART_KNOB);
-        lv_obj_set_ext_click_area(progress_value,25);
+        lv_obj_set_style_bg_color(progress_value,color(TEXT),LV_PART_KNOB);
+        lv_obj_set_style_pad_all(progress_value,6,LV_PART_KNOB);
+        lv_obj_set_ext_click_area(progress_value,26);
         lv_slider_set_range(progress_value,0,1000);
+        lv_obj_add_event_cb(progress_value,seek_preview,LV_EVENT_VALUE_CHANGED,NULL);
         lv_obj_add_event_cb(progress_value,seek_local,LV_EVENT_RELEASED,NULL);
     } else lv_bar_set_range(progress_value,0,1000);
     refresh_progress();
-
-    if (info.controls) {
-        /* Same transport handlers as lock screen, on the full-width strip. */
-        lv_obj_t *transport=card(screen,24,278,432,66);
-        lv_obj_set_style_bg_opa(transport,LV_OPA_TRANSP,0);
-        playback_buttons(transport,0,&info);
-    } else if(info.aux && source_known) {
-        label(screen,"在外部设备控制播放",24,294,432,font_body,MUTED);
+    if(info.controls) {
+        bool pending=(active_audio_view==BLUETOOTH && bt_transport_pending()) ||
+                     (active_audio_view==ONLINE && pending_event_id!=0);
+        lv_obj_t *prev=glyph_hit(screen,LV_SYMBOL_PREV,91,322,58,audio_transport,"previous",false);
+        lv_obj_t *toggle=glyph_hit(screen,pending?"等待":info.playing?"":LV_SYMBOL_PLAY,
+                                  203,313,74,audio_transport,"toggle",true);
+        if(info.playing && !pending) {
+            for(int i=0;i<2;i++) {
+                lv_obj_t *stem=card(toggle,25+i*18,22,6,30);
+                lv_obj_set_style_radius(stem,3,0);
+                lv_obj_set_style_bg_color(stem,color(ON_ACCENT),0);
+                lv_obj_remove_flag(stem,LV_OBJ_FLAG_CLICKABLE);
+            }
+        }
+        lv_obj_t *next=glyph_hit(screen,LV_SYMBOL_NEXT,331,322,58,audio_transport,"next",false);
+        if(pending) {
+            lv_obj_add_state(prev,LV_STATE_DISABLED);
+            lv_obj_add_state(toggle,LV_STATE_DISABLED);
+            lv_obj_add_state(next,LV_STATE_DISABLED);
+        }
     } else {
-        button(screen,"选择音源",24,281,432,61,true,navigate,(void *)(intptr_t)SOURCES);
+        button(screen,"选择音源",96,324,288,58,true,navigate,(void *)(intptr_t)SOURCES);
     }
-    int v=audio_get_volume();
-    char volume_text[32];
-    if(v>=0) snprintf(volume_text,sizeof(volume_text),"%d%%",v);
-    else snprintf(volume_text,sizeof(volume_text),"音量未知");
-    button(screen,panel_audio_muted()==1?LV_SYMBOL_MUTE:LV_SYMBOL_VOLUME_MID,
-           24,348,58,58,false,audio_mute_click,NULL);
-    source_volume_slider(screen,105,372,258);
-    label(screen,volume_text,376,365,80,font_small,MUTED);
     dock(screen,TAB_PLAYER);
 }
 
@@ -1427,6 +1786,7 @@ static void update_clock(lv_timer_t *timer)
     reconcile_online_playback();
     if (pending_event_id && milliseconds() >= pending_event_deadline) {
         pending_event_id = 0;
+        playlist_refreshing = false;
         requested_playlist[0] = 0;
         network_error = "网易云服务响应超时，请重试";
         if (page == HOME || page == LOCKED || page == SOURCES || page == LOGIN ||
@@ -1434,7 +1794,7 @@ static void update_clock(lv_timer_t *timer)
     }
     if (*requested_playlist && milliseconds() >= playlist_deadline) {
         requested_playlist[0] = 0;
-        if (playlist_status) lv_label_set_text(playlist_status, "加载超时，轻触歌单重试");
+        if (playlist_status) { lv_label_set_text(playlist_status, "加载超时，请重试"); lv_obj_remove_flag(playlist_status, LV_OBJ_FLAG_HIDDEN); }
     }
     if (page != LOGIN && page != LOCKED && page != WIFI_PASSWORD && page != BLUETOOTH_NAME && idle_seconds &&
         lv_display_get_inactive_time(NULL) >= idle_seconds * 1000) {
@@ -1470,7 +1830,7 @@ static void screensaver(lv_obj_t *screen)
         label(playing, info.title, 20, 10, 392, font_body, TEXT);
         label(playing, control_error ? control_error : info.detail,
               20, 44, 392, font_small, MUTED);
-        playback_buttons(playing, 78, &info);
+        playback_buttons(playing, 78, 64, &info);
     } else if (info.visible) {
         lv_obj_t *status = label(screen, info.detail, 24, 310, 432, font_small, MUTED);
         lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_CENTER, 0);
@@ -1487,7 +1847,7 @@ static void render(void)
     clock_time = NULL;
     clock_date = NULL;
     playlist_status = NULL;
-    progress_caption=progress_value=NULL;
+    progress_caption=progress_end_caption=progress_value=NULL;
     boot_countdown = NULL;
     lv_obj_clean(screen);
     lv_obj_set_style_bg_color(screen, color(BG), 0);
@@ -1577,6 +1937,11 @@ static void update_state(lv_timer_t *timer)
     }
     bool matches = network_matches(next);
     const cJSON *selection = cJSON_GetObjectItemCaseSensitive(next, "selected_playlist");
+    const cJSON *old_selection=cJSON_GetObjectItemCaseSensitive(state,"selected_playlist");
+    bool same_playlist=matches && *field(selection,"id","") &&
+        !strcmp(field(old_selection,"id",""),field(selection,"id",""));
+    bool page_changed=same_playlist &&
+        json_number(state,"track_offset",0)!=json_number(next,"track_offset",0);
     bool requested = matches && *requested_playlist &&
                      !strcmp(requested_playlist, field(selection, "id", ""));
     bool waiting = page == LOCKED && unlocked_page == PLAYLISTS;
@@ -1591,18 +1956,21 @@ static void update_state(lv_timer_t *timer)
         ack->valuedouble == (double)pending_event_id;
     if (acknowledged) {
         pending_event_id = 0;
+        playlist_refreshing = false;
         network_error = NULL;
     }
     const char *status = matches ? field(next, "status", "unconfigured") : "";
     if (!strcmp(status, "logged_in") && page == LOGIN) { page=PLAYLISTS; panel_nav_visit(&navigation,page); }
     if (requested) {
         panel_nav_select(&navigation,requested_playlist);
+        panel_nav_save_scroll(&navigation,TRACKS,0);
         if (page == PLAYLISTS) page = TRACKS;
         if (waiting) unlocked_page = TRACKS;
         if (navigation.library==PLAYLISTS) panel_nav_visit(&navigation,TRACKS);
         requested_playlist[0] = 0;
     } else if (matches && *field(selection,"id","")) {
         panel_nav_select(&navigation,field(selection,"id",""));
+        if(page_changed) panel_nav_save_scroll(&navigation,TRACKS,0);
     }
     if (matches && panel_auth_can_scan(status,true) && navigation.library==TRACKS) {
         panel_nav_visit(&navigation,PLAYLISTS); if(page==TRACKS) page=PLAYLISTS;
@@ -1696,6 +2064,9 @@ int main(int argc, char **argv)
         return 1;
     }
     panel_touch_attach();
+    for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev))
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
+            lv_indev_add_event_cb(indev, playlist_pointer_released, LV_EVENT_RELEASED, NULL);
     font_small = lv_tiny_ttf_create_file("S:/usr/lib/fonts/PingFang-Regular.ttf", 18);
     font_body = lv_tiny_ttf_create_file("S:/usr/lib/fonts/PingFang-Regular.ttf", 24);
     font_title = lv_tiny_ttf_create_file("S:/usr/lib/fonts/PingFang-Regular.ttf", 32);
@@ -1739,6 +2110,7 @@ int main(int argc, char **argv)
         wifi_poll_ui();
         audio_poll_ui();
         lv_timer_handler();
+        playlist_pull_poll();
         nanosleep(&delay, NULL);
     }
     if (!panel_off) (void)stop_online_now(800);

@@ -55,7 +55,6 @@ bool panel_audio_agent_ready(void);
 void panel_audio_agent_stop(void);
 bool panel_audio_pairing_open(const panel_audio_state_t *state);
 bool panel_audio_disconnect(void);
-bool panel_audio_bt_command(const char *command); /* Play, Pause, Next, Previous */
 /* The target is a MediaPlayer1 or a MediaControl1 device path.
  * One isolated nonblocking job: command=NULL refreshes status only.
  * Poll: 0 pending, 1 result, -1 no result/failure. */

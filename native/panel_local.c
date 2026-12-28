@@ -65,35 +65,6 @@ static bool write_brightness(int value)
     return fclose(file) == 0 && written;
 }
 
-static int read_volume(const char *command)
-{
-    FILE *output = popen(command, "r");
-    if (!output) return -1;
-    int volume = -1;
-    char line[256];
-    while (fgets(line, sizeof(line), output)) {
-        const char *percent = strchr(line, '[');
-        if (!strstr(line, ": Playback") || !percent) continue;
-        int value;
-        char unit;
-        if (sscanf(percent, "[%d%c", &value, &unit) == 2 && unit == '%' &&
-            value >= 0 && value <= 100) volume = value;
-    }
-    return pclose(output) == 0 ? volume : -1;
-}
-
-int panel_volume(void)
-{
-    return read_volume("LC_ALL=C /usr/bin/amixer sget Master 2>/dev/null");
-}
-
-int panel_set_volume(int delta)
-{
-    return read_volume(delta > 0 ?
-        "LC_ALL=C /usr/bin/amixer sset Master 2+ 2>/dev/null" :
-        "LC_ALL=C /usr/bin/amixer sset Master 2- 2>/dev/null");
-}
-
 int panel_brightness(void)
 {
     int current = read_number(BRIGHTNESS);

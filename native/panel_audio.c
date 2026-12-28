@@ -592,15 +592,6 @@ static bool bt_command_path(const char *target, const char *command)
     return call(cmd);
 }
 
-bool panel_audio_bt_command(const char *command)
-{
-    if (!bt_command_valid(command)) return false;
-    panel_audio_state_t state;
-    if (!panel_audio_status(&state)) return false;
-    const char *target = *state.player ? state.player : state.control_connected ? state.device_path : NULL;
-    return bt_command_path(target, command);
-}
-
 /* The AVRCP call and status read may each wait on D-Bus. Keep both out
  * of the LVGL event loop; there is never more than one child in flight.
  * A transport command uses the UI-supplied, validated cached player path. */

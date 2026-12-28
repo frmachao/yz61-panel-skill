@@ -56,8 +56,8 @@ func TestCoverWorker(t *testing.T) {
 			items[1]["cover_path"] = "https://untrusted.invalid/secret"
 			_ = json.NewEncoder(w).Encode(map[string]any{"playlists": items})
 		case "/covers":
-			if r.URL.Query().Get("id") == "daily-cover" {
-				w.Header().Set("ETag", directImageVersion("fixture daily cover"))
+			if id := r.URL.Query().Get("id"); id == "daily-cover" || id == "second-cover" {
+				w.Header().Set("ETag", directImageVersion(id))
 				if r.Method == "HEAD" {
 					return
 				}
@@ -172,6 +172,10 @@ func TestForegroundInterruptsArtwork(t *testing.T) {
 		case "/providers/netease/playlists":
 			w.Write([]byte(`{"playlists":[{"id":"p","name":"Playlist","count":1,"cover_path":"covers?id=img"}]}`))
 		case "/covers":
+			w.Header().Set("ETag", directImageVersion("fixture"))
+			if r.Method == "HEAD" {
+				return
+			}
 			if calls.Add(1) == 1 {
 				close(started)
 				<-r.Context().Done()
@@ -227,9 +231,10 @@ func TestDailyCoverRefresh(t *testing.T) {
 		}
 		artworkCalls[r.URL.Path]++
 		colors := map[string]color.RGBA{
-			"/first.jpg": {G: 200, A: 255},
-			"/daily.jpg": {R: 210, A: 255},
-			"/next.jpg":  {B: 220, A: 255},
+			"/first.jpg":   {G: 200, A: 255},
+			"/daily.jpg":   {R: 210, A: 255},
+			"/next.jpg":    {B: 220, A: 255},
+			"/changed.jpg": {G: 130, B: 100, A: 255},
 		}
 		pixel, ok := colors[r.URL.Path]
 		if !ok {
@@ -348,6 +353,30 @@ func TestDailyCoverRefresh(t *testing.T) {
 	forceRefresh()
 	if b.s.Playlists[0].CoverFile != next || artworkCalls["/next.jpg"] != 1 {
 		t.Fatal("restored artwork should recover using valid existing cache")
+	}
+	// Pull-to-refresh re-enters the same provider before either TTL expires.
+	f.dailyReply = `{"code":200,"data":{"dailySongs":[{"id":793,"name":"new daily","al":{"picUrl":"https://p1.music.126.net/daily.jpg"}}]}}`
+	f.playlistReply = `{"code":200,"playlist":{"tracks":[{"id":900,"name":"new first","al":{"picUrl":"https://p1.music.126.net/changed.jpg"}}],"trackIds":[{"id":900}]}}`
+	b.s.Playback = playbackState{Status: "paused", TrackID: "456"}
+	b.queue = []track{{ID: "456"}}
+	b.handle(event{ID: 80, Action: "provider", Resource: "netease"})
+	drain()
+	if b.s.Playlists[0].CoverFile != first || colorAt(b.s.Playlists[1].CoverFile).G != 130 || b.s.Playlists[1].CoverFile == ordinary {
+		t.Fatal("explicit refresh did not revalidate daily and ordinary first-track artwork")
+	}
+	if artworkCalls["/daily.jpg"] != 1 || artworkCalls["/changed.jpg"] != 1 || b.s.Playback.TrackID != "456" || b.s.Playback.Status != "paused" || len(b.queue) != 1 {
+		t.Fatal("refresh redownloaded unchanged artwork or changed playback")
+	}
+	b.handle(event{ID: 81, Action: "provider", Resource: "netease"})
+	drain()
+	if artworkCalls["/changed.jpg"] != 1 {
+		t.Fatal("ordinary artwork cache not reused")
+	}
+	f.playlistReply = `{"code":200,"playlist":{"tracks":[{"id":901,"name":"no art"}],"trackIds":[{"id":901}]}}`
+	b.handle(event{ID: 82, Action: "provider", Resource: "netease"})
+	drain()
+	if b.s.Playlists[1].CoverFile != "" {
+		t.Fatal("ordinary missing artwork retained stale image")
 	}
 }
 

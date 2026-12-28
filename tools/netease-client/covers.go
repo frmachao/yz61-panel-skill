@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,7 +30,10 @@ const (
 )
 
 type coverJob struct{ playlistID, opaque, trackID string }
-type coverResult struct{ playlistID, path, trackID, opaque string }
+type coverResult struct {
+	playlistID, path, trackID, opaque string
+	total                             *int
+}
 
 // Only the documented relative route and a single opaque ID are allowed.
 // This also rejects URLs, traversal attempts, extra query parameters and fragments.
@@ -48,28 +52,31 @@ func coverID(path string) (string, bool) {
 	return q.Get("id"), true
 }
 
-// Only daily recommendations need revalidation: the opaque playlist ID itself
-// does not change when the first recommendation (and its artwork) changes.
-func (g *gateway) coverVersion(ctx context.Context, id string) (string, error) {
+// Playlist IDs remain stable when their first track and artwork change.
+func (g *gateway) coverVersion(ctx context.Context, id string) (string, *int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	r, err := g.request(ctx, "HEAD", "covers", url.Values{"id": {id}})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	resp, err := g.artwork.Do(r)
 	if err != nil {
-		return "", errors.New("cover unavailable")
+		return "", nil, errors.New("cover unavailable")
 	}
 	defer resp.Body.Close()
+	var total *int
+	if n, err := strconv.Atoi(resp.Header.Get("X-Playlist-Count")); err == nil && n >= 0 {
+		total = &n
+	}
 	tag := resp.Header.Get("ETag")
 	if resp.StatusCode != 200 || len(tag) != 66 || tag[0] != '"' || tag[65] != '"' {
-		return "", errors.New("cover unavailable")
+		return "", total, errors.New("cover unavailable")
 	}
 	if _, err := hex.DecodeString(tag[1:65]); err != nil {
-		return "", errors.New("invalid cover version")
+		return "", total, errors.New("invalid cover version")
 	}
-	return tag, nil
+	return tag, total, nil
 }
 
 func (g *gateway) thumbnail(ctx context.Context, id, version string) ([]byte, error) {
@@ -339,14 +346,14 @@ func (b *bridge) resumeCovers() {
 			if job.trackID != "" {
 				version = trackCoverTag(job.opaque)
 			}
-			if job.playlistID == directDailyID {
+			if job.playlistID != "" {
 				var err error
-				version, err = g.coverVersion(ctx, job.opaque)
+				version, result.total, err = g.coverVersion(ctx, job.opaque)
 				if ctx.Err() != nil {
 					return
 				}
 				if err != nil {
-					// A recommendation without a usable image must not keep yesterday's cover.
+					// Missing artwork must not keep the previous cover.
 					select {
 					case results <- result:
 					case <-ctx.Done():
@@ -354,7 +361,7 @@ func (b *bridge) resumeCovers() {
 					}
 					continue
 				}
-				key = directDailyID + ":" + version
+				key = "playlist-art:" + version
 			}
 			path := cacheFilename(dir, provider, key)
 			if !cachedThumbnail(path) {
@@ -417,11 +424,16 @@ func (b *bridge) pollCovers() {
 			for i := range b.s.Playlists {
 				if b.s.Playlists[i].ID == r.playlistID {
 					b.s.Playlists[i].CoverFile = r.path
+					if r.total != nil {
+						b.s.Playlists[i].Count = *r.total
+						b.s.Playlists[i].CountKnown = true
+					}
 					break
 				}
 			}
 			if b.s.Selected != nil && b.s.Selected.ID == r.playlistID {
 				b.s.Selected.CoverFile = r.path
+				// Keep selected total fixed to the current metadata page snapshot.
 			}
 		default:
 			return

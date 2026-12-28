@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +39,11 @@ type state struct {
 	Playlists           []playlist    `json:"playlists"`
 	Tracks              []track       `json:"tracks"`
 	Selected            *playlist     `json:"selected_playlist,omitempty"`
+	TrackOffset         int           `json:"track_offset"`
+	TracksLoaded        int           `json:"tracks_loaded"`
+	TracksTotal         int           `json:"tracks_total"`
+	TracksHasMore       bool          `json:"tracks_has_more"`
+	TracksHasPrevious   bool          `json:"tracks_has_previous"`
 	EventAck            uint64        `json:"event_ack"`
 }
 type event struct {
@@ -200,7 +206,7 @@ func (b *bridge) account() error {
 			if count < 0 {
 				count = 0
 			}
-			out = append(out, playlist{ID: item.ID, Name: clip(item.Name, 200), Count: count, Type: kind})
+			out = append(out, playlist{ID: item.ID, Name: clip(item.Name, 200), Count: count, CountKnown: item.CountKnown == nil || *item.CountKnown, Type: kind})
 			if opaque, ok := coverID(item.CoverPath); ok {
 				jobs = append(jobs, coverJob{playlistID: item.ID, opaque: opaque})
 			}
@@ -408,7 +414,8 @@ func (b *bridge) pollLogin() {
 	}
 	b.loginUpdate(v)
 }
-func (b *bridge) loadPlaylist(id string) {
+func (b *bridge) loadPlaylist(id string) { b.loadPlaylistPage(id, 0, false) }
+func (b *bridge) loadPlaylistPage(id string, offset int, reuse bool) {
 	if b.s.Status != "logged_in" || !validID(id) {
 		return
 	}
@@ -424,13 +431,21 @@ func (b *bridge) loadPlaylist(id string) {
 		return
 	}
 	var v tracksResponse
-	if err := b.g.call("GET", "providers/"+b.s.Provider+"/playlists/"+id+"/tracks", &v); err != nil {
+	path := "providers/" + b.s.Provider + "/playlists/" + id + "/tracks"
+	if reuse {
+		path += "/" + strconv.Itoa(offset)
+	}
+	if err := b.g.call("GET", path, &v); err != nil {
+		if reuse {
+			b.s.Message = "无法加载歌单这一页，请重新打开歌单"
+			return
+		}
 		b.fail(err)
 		return
 	}
 	out := []track{}
 	for _, t := range v.Tracks {
-		if !validID(t.ID) || t.Provider != "" && t.Provider != b.s.Provider || len(out) >= 40 {
+		if !validID(t.ID) || t.Provider != "" && t.Provider != b.s.Provider || len(out) >= maxPlaylistTracks {
 			continue
 		}
 		t.Provider = b.s.Provider
@@ -439,19 +454,42 @@ func (b *bridge) loadPlaylist(id string) {
 		if opaque, ok := coverID(v.CoverPaths[t.ID]); ok && trackCoverTag(opaque) != "" {
 			t.coverOpaque = opaque
 		}
-		available := true
-		t.PlaybackAvailable = &available
+		if t.PlaybackAvailable == nil {
+			available := true
+			t.PlaybackAvailable = &available
+		}
 		out = append(out, t)
+	}
+	if v.Total != nil {
+		selected.Count = max(*v.Total, offset+len(out))
+		selected.CountKnown = true
+	} else {
+		selected.Count = max(selected.Count, len(out))
+	}
+	for i := range b.s.Playlists {
+		if b.s.Playlists[i].ID == id {
+			b.s.Playlists[i].Count = selected.Count
+			b.s.Playlists[i].CountKnown = selected.CountKnown
+			break
+		}
 	}
 	b.s.Selected = selected
 	b.s.Tracks = out
+	b.s.TrackOffset = offset
+	b.s.TracksLoaded = len(out)
+	b.s.TracksTotal = selected.Count
+	b.s.TracksHasMore = v.HasMore
+	b.s.TracksHasPrevious = offset > 0
 	b.s.Message = ""
+	if !v.HasMore && offset+len(out) < selected.Count {
+		b.s.Message = "部分曲目元数据不可用"
+	}
 }
 func (b *bridge) handle(e event) {
 	// Ack even invalid or failed events so the UI can leave its pending state.
 	defer func() { b.s.EventAck = e.ID }()
 	switch e.Action {
-	case "provider", "select_provider", "login", "logout", "playlist":
+	case "provider", "select_provider", "login", "logout", "playlist", "playlist_more", "playlist_prev":
 		b.cancelCovers()
 		defer b.resumeCovers()
 	}
@@ -488,6 +526,16 @@ func (b *bridge) handle(e event) {
 		}
 	case "playlist":
 		b.loadPlaylist(e.Resource)
+	case "playlist_more", "playlist_prev":
+		if b.s.Selected == nil || b.s.Selected.ID != e.Resource {
+			return
+		}
+		if e.Action == "playlist_more" && b.s.TracksHasMore {
+			b.loadPlaylistPage(e.Resource, b.s.TrackOffset+maxPlaylistTracks, true)
+		}
+		if e.Action == "playlist_prev" && b.s.TracksHasPrevious {
+			b.loadPlaylistPage(e.Resource, max(0, b.s.TrackOffset-maxPlaylistTracks), true)
+		}
 	case "play":
 		b.playTrack(e.Resource)
 	case "toggle":
@@ -547,6 +595,7 @@ func (b *bridge) publish() error {
 	for err == nil && len(body) >= 64000 && (len(snapshot.Tracks) > 0 || len(snapshot.Playlists) > 0) {
 		if len(snapshot.Tracks) > 0 {
 			snapshot.Tracks = snapshot.Tracks[:len(snapshot.Tracks)-1]
+			snapshot.TracksLoaded = len(snapshot.Tracks)
 		} else {
 			snapshot.Playlists = snapshot.Playlists[:len(snapshot.Playlists)-1]
 		}

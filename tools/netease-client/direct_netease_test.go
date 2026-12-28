@@ -25,6 +25,8 @@ type directFixture struct {
 	dailyReply    string
 	playlistReply string
 	accountReply  string
+	listReply     string
+	detailLookup  bool
 	audioCalls    int
 }
 
@@ -104,13 +106,31 @@ func (f *directFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			f.t.Fatal("account id lost")
 		}
 		reply = `{"code":200,"playlist":[{"id":123,"name":"fixture playlist","trackCount":2,"coverImgUrl":"https://p1.music.126.net/playlist.jpg"}],"more":false}`
+		if f.listReply != "" {
+			reply = f.listReply
+		}
 	case "/api/v6/playlist/detail":
+		if f.detailLookup && dNum(data["n"]) != maxPlaylistTracks {
+			f.t.Fatal("background/detail metadata shape differs")
+		}
 		reply = `{"code":200,"playlist":{"tracks":[{"id":456,"name":"fixture track","dt":1000,"ar":[{"name":"fixture artist"}],"al":{"picUrl":"http://p1.music.126.net/first.jpg"},"url":"https://example.invalid/do-not-stream"}],"trackIds":[{"id":456},{"id":457}]}}`
 		if f.playlistReply != "" {
 			reply = f.playlistReply
 		}
 	case "/api/v3/song/detail":
 		reply = `{"code":200,"songs":[{"id":457,"name":"second fixture"}]}`
+		if f.detailLookup {
+			var ids []map[string]string
+			if json.Unmarshal([]byte(dText(data["c"])), &ids) != nil {
+				f.t.Fatal("invalid detail IDs")
+			}
+			songs := []map[string]any{}
+			for _, v := range ids {
+				songs = append(songs, map[string]any{"id": v["id"], "name": "fixture track"})
+			}
+			encoded, _ := json.Marshal(map[string]any{"code": 200, "songs": songs})
+			reply = string(encoded)
+		}
 	case "/api/v3/discovery/recommend/songs":
 		reply = `{"code":200,"data":{"dailySongs":[{"id":789,"name":"fixture daily","al":{"picUrl":"https://p1.music.126.net/daily.jpg"}}]}}`
 		if f.dailyReply != "" {
@@ -417,5 +437,127 @@ func TestRestoreDefinitiveStates(t *testing.T) {
 	b.refresh()
 	if b.s.Status != "unconfigured" {
 		t.Fatal("expired QR stuck in restoring")
+	}
+}
+
+func TestPlaylistTrackCounts(t *testing.T) {
+	ids, rows := []map[string]any{}, []map[string]any{}
+	for i := 0; i < 125; i++ {
+		id := 1000 + i
+		ids = append(ids, map[string]any{"id": id})
+		if i != 5 {
+			rows = append(rows, map[string]any{"id": id, "name": "fixture track"})
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"code": 200, "playlist": map[string]any{"trackCount": 125, "tracks": rows, "trackIds": ids}})
+	f := &directFixture{t: t, playlistReply: string(raw)}
+	b, _ := syntheticSavedBridge(t, f)
+	b.refresh()
+	deadline := time.Now().Add(4 * time.Second)
+	for b.coverResults != nil && time.Now().Before(deadline) {
+		b.coverPollAt = time.Time{}
+		b.pollCovers()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if b.coverResults != nil {
+		t.Fatal("cover worker stalled")
+	}
+	if len(b.s.Playlists) != 2 || b.s.Playlists[0].Count != 1 || b.s.Playlists[1].Count != 125 {
+		t.Fatalf("metadata counts incorrect: %+v", b.s.Playlists)
+	}
+	b.loadPlaylist("123")
+	if b.s.Selected == nil || b.s.Selected.Count != 125 || len(b.s.Tracks) != maxPlaylistTracks-1 || b.s.Playlists[1].Count != 125 {
+		t.Fatalf("count should include total 125, 29 loaded, missing metadata; selected=%+v loaded=%d", b.s.Selected, len(b.s.Tracks))
+	}
+	if err := b.publish(); err != nil {
+		t.Fatal(err)
+	}
+	stateJSON, err := os.ReadFile(filepath.Join(b.dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual state
+	if json.Unmarshal(stateJSON, &actual) != nil || actual.Selected.Count != 125 || len(actual.Tracks) != maxPlaylistTracks-1 {
+		t.Fatal("published total/loaded mismatch")
+	}
+	b.loadPlaylist(directDailyID)
+	if b.s.Selected == nil || b.s.Selected.Count != 1 || len(b.s.Tracks) != 1 {
+		t.Fatal("daily detail/count inconsistent")
+	}
+}
+
+func TestPlaylistPagination(t *testing.T) {
+	makeList := func(total, reported int) string {
+		ids, rows := []map[string]any{}, []map[string]any{}
+		for i := 0; i < total; i++ {
+			id := 1000 + i
+			ids = append(ids, map[string]any{"id": id})
+			if i < maxPlaylistTracks {
+				rows = append(rows, map[string]any{"id": id, "name": "fixture track"})
+			}
+		}
+		raw, _ := json.Marshal(map[string]any{"code": 200, "playlist": map[string]any{"trackCount": reported, "tracks": rows, "trackIds": ids}})
+		return string(raw)
+	}
+	f := &directFixture{t: t, detailLookup: true, playlistReply: makeList(34, 32), listReply: `{"code":200,"playlist":[{"id":123,"name":"fixture","trackCount":32}]}`}
+	b, _ := syntheticSavedBridge(t, f)
+	drain := func() {
+		deadline := time.Now().Add(4 * time.Second)
+		for b.coverResults != nil && time.Now().Before(deadline) {
+			b.coverPollAt = time.Time{}
+			b.pollCovers()
+			time.Sleep(5 * time.Millisecond)
+		}
+		if b.coverResults != nil {
+			t.Fatal("cover worker stalled")
+		}
+	}
+	b.refresh()
+	if b.s.Playlists[1].CountKnown {
+		t.Fatal("unvalidated stale 32 advertised")
+	}
+	drain()
+	if !b.s.Playlists[1].CountKnown || b.s.Playlists[1].Count != 34 {
+		t.Fatal("count was not corrected before opening detail")
+	}
+	f.playlistReply = makeList(170, 170)
+	b.handle(event{ID: 1, Action: "provider", Resource: "netease"})
+	drain()
+	if b.s.Playlists[1].Count != 170 {
+		t.Fatal("170 total not validated")
+	}
+	b.handle(event{ID: 2, Action: "playlist", Resource: "123"})
+	b.s.Playback = playbackState{Status: "paused", TrackID: "1000"}
+	b.queue = append([]track(nil), b.s.Tracks...)
+	seen := map[string]bool{}
+	for page, want := range []int{30, 30, 30, 30, 30, 20} {
+		if b.s.TrackOffset != page*maxPlaylistTracks || b.s.TracksLoaded != want || b.s.TracksTotal != 170 || b.s.TracksHasMore != (page < 5) || b.s.TracksHasPrevious != (page > 0) {
+			t.Fatalf("bad page %d: offset %d rows %d total %d more %v", page, b.s.TrackOffset, b.s.TracksLoaded, b.s.TracksTotal, b.s.TracksHasMore)
+		}
+		for _, row := range b.s.Tracks {
+			if seen[row.ID] {
+				t.Fatal("duplicate across pages")
+			}
+			seen[row.ID] = true
+		}
+		if page < 5 {
+			b.handle(event{ID: uint64(3 + page), Action: "playlist_more", Resource: "123"})
+			if b.s.EventAck != uint64(3+page) {
+				t.Fatal("missing page ack")
+			}
+		}
+	}
+	if len(seen) != 170 || len(b.queue) != maxPlaylistTracks || b.s.Playback.Status != "paused" || b.s.Playback.TrackID != "1000" {
+		t.Fatal("page missing or playback changed")
+	}
+	b.handle(event{ID: 20, Action: "playlist_more", Resource: directDailyID})
+	if b.s.TrackOffset != 150 {
+		t.Fatal("stale playlist callback changed page")
+	}
+	for i := 0; i < 5; i++ {
+		b.handle(event{ID: uint64(21 + i), Action: "playlist_prev", Resource: "123"})
+	}
+	if b.s.TrackOffset != 0 || len(b.s.Tracks) != maxPlaylistTracks || b.s.Tracks[0].ID != "1000" {
+		t.Fatal("previous page failed")
 	}
 }

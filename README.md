@@ -13,9 +13,9 @@ Codex 用户也可克隆到 `~/.codex/skills/yz61-panel-skill`，调用 `$yz61-p
 
 | 播放 | 曲库 |
 | --- | --- |
-| ![播放主页](assets/screenshots/v2/player.png) | ![曲库与音源](assets/screenshots/v2/sources.png) |
+| ![播放主页](assets/screenshots/v3/player.png) | ![曲库与音源](assets/screenshots/v3/sources.png) |
 | **音频** | **设置** |
-| ![音频设置](assets/screenshots/v2/audio-volume.png) | ![系统设置](assets/screenshots/v2/settings.png) |
+| ![音频设置](assets/screenshots/v3/audio-volume.png) | ![系统设置](assets/screenshots/v3/settings.png) |
 
 [Skill](SKILL.md) · [部署与验收](references/deployment.md) · [原厂回退](references/recovery.md) · [依赖许可](native/THIRD_PARTY.md) · [网易云参考代码许可](tools/netease-client/LICENSE.ypm-plugin-netease)
 

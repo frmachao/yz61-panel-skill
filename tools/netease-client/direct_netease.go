@@ -91,6 +91,12 @@ type directTransport struct {
 	verified          bool
 	qr                directQR
 	playlists         map[string]bool
+	playlistCounts    map[string]int
+	countValidated    map[string]bool
+	pageID            string
+	pageIDs           []string
+	pageTotal         int
+	pageDaily         []directTrack
 	coverIDs          map[string]string
 	covers            map[string]directCover
 	trackArtwork      map[string]string
@@ -352,6 +358,9 @@ func (d *directTransport) call(ctx context.Context, path string, params map[stri
 }
 func (d *directTransport) clearLibrary() {
 	d.playlists = map[string]bool{}
+	d.playlistCounts = nil
+	d.countValidated = nil
+	d.pageID, d.pageIDs, d.pageDaily = "", nil, nil
 	d.coverIDs = map[string]string{}
 	d.covers = map[string]directCover{}
 	d.trackArtwork = nil
@@ -620,8 +629,19 @@ func (d *directTransport) list(ctx context.Context) (playlistsResponse, error) {
 	if e != nil {
 		return playlistsResponse{}, e
 	}
-	items := []playlistWire{{ID: directDailyID, Name: "每日推荐", Type: "daily", Count: len(d.daily), CoverPath: d.coverPath(directDailyID)}}
+	// Explicit library reload revalidates first-track artwork even inside the TTL.
+	d.dailyUntil = time.Time{}
+	for id, cover := range d.covers {
+		cover.until = time.Time{}
+		d.covers[id] = cover
+	}
+	unknown := false
+	items := []playlistWire{{CountKnown: &unknown, ID: directDailyID, Name: "每日推荐", Type: "daily", Count: d.playlistCounts[directDailyID], CoverPath: d.coverPath(directDailyID)}}
 	seen := map[string]bool{directDailyID: true}
+	counts := map[string]int{}
+	if n, ok := d.playlistCounts[directDailyID]; ok {
+		counts[directDailyID] = n
+	}
 	for _, v := range dArray(v["playlist"]) {
 		m := dObject(v)
 		id := dID(m["id"])
@@ -629,18 +649,38 @@ func (d *directTransport) list(ctx context.Context) (playlistsResponse, error) {
 			continue
 		}
 		seen[id] = true
-		items = append(items, playlistWire{ID: id, Name: dClip(dText(m["name"]), 160), Count: int(dNum(m["trackCount"])), Type: "playlist", CoverPath: d.coverPath(id)})
+		counts[id] = max(0, int(dNum(m["trackCount"])))
+		items = append(items, playlistWire{CountKnown: &unknown, ID: id, Name: dClip(dText(m["name"]), 160), Count: int(dNum(m["trackCount"])), Type: "playlist", CoverPath: d.coverPath(id)})
 	}
 	d.playlists = seen
+	d.playlistCounts = counts
+	d.countValidated = map[string]bool{}
+	d.pageID, d.pageIDs, d.pageDaily = "", nil, nil
 	partial, _ := v["more"].(bool)
 	return playlistsResponse{Playlists: items, Nickname: d.saved.Nickname, Partial: partial}, nil
 }
 func (d *directTransport) tracks(ctx context.Context, id string, limit int) ([]directTrack, error) {
+	return d.trackPage(ctx, id, 0, limit, false, false)
+}
+func (d *directTransport) trackPage(ctx context.Context, id string, offset, limit int, paged, reuse bool) ([]directTrack, error) {
 	if !d.playlists[id] {
 		return nil, dErr(404, "未知歌单")
 	}
+	if paged && reuse {
+		if d.pageID != id {
+			return nil, dErr(409, "歌单已切换，请重新打开")
+		}
+		if id == directDailyID {
+			return d.pageDaily[min(offset, len(d.pageDaily)):min(offset+limit, len(d.pageDaily))], nil
+		}
+		return d.trackDetails(ctx, d.pageIDs[min(offset, len(d.pageIDs)):min(offset+limit, len(d.pageIDs))], map[string]directTrack{})
+	}
 	if id == directDailyID {
 		if time.Now().Before(d.dailyUntil) {
+			if paged {
+				d.pageID, d.pageDaily, d.pageTotal = id, append([]directTrack(nil), d.daily...), d.playlistCounts[id]
+				return d.pageDaily[:min(limit, len(d.pageDaily))], nil
+			}
 			return d.daily, nil
 		}
 		v, e := d.accountCall(ctx, "/api/v3/discovery/recommend/songs", map[string]any{})
@@ -648,22 +688,26 @@ func (d *directTransport) tracks(ctx context.Context, id string, limit int) ([]d
 			return nil, e
 		}
 		out := []directTrack{}
-		for _, v := range dArray(dObject(v["data"])["dailySongs"]) {
+		songs := dArray(dObject(v["data"])["dailySongs"])
+		d.playlistCounts[directDailyID] = len(songs)
+		d.countValidated[directDailyID] = true
+		for _, v := range songs {
 			if x := directMapTrack(v); x.item.ID != "" {
 				out = append(out, x)
-			}
-			if len(out) >= 50 {
-				break
 			}
 		}
 		d.daily = out
 		d.dailyUntil = time.Now().Add(5 * time.Minute)
+		if paged {
+			d.pageID, d.pageDaily, d.pageTotal = id, append([]directTrack(nil), out...), d.playlistCounts[id]
+			return d.pageDaily[:min(limit, len(d.pageDaily))], nil
+		}
 		return out, nil
 	}
 	if !directDigits.MatchString(id) {
 		return nil, dErr(404, "未知歌单")
 	}
-	v, e := d.accountCall(ctx, "/api/v6/playlist/detail", map[string]any{"id": id, "n": limit, "s": 0})
+	v, e := d.accountCall(ctx, "/api/v6/playlist/detail", map[string]any{"id": id, "n": maxPlaylistTracks, "s": 0})
 	if e != nil {
 		return nil, e
 	}
@@ -681,18 +725,41 @@ func (d *directTransport) tracks(ctx context.Context, id string, limit int) ([]d
 		}
 	}
 	ids := []string{}
-	missing := []map[string]string{}
+	seen := map[string]bool{}
 	for _, v := range dArray(p["trackIds"]) {
 		id := dID(dObject(v)["id"])
-		if id == "" {
-			continue
+		if id != "" && !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
 		}
-		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		for _, x := range out {
+			if !seen[x.item.ID] {
+				ids = append(ids, x.item.ID)
+				seen[x.item.ID] = true
+			}
+		}
+	}
+	// Some provider detail responses report trackCount below the actual ID
+	// list. Reconcile all observed metadata; preserve a larger reported total
+	// when the returned ID list is only partial. Do this for cover HEAD too.
+	reported := d.playlistCounts[id]
+	if p["trackCount"] != nil {
+		reported = max(0, int(dNum(p["trackCount"])))
+	}
+	d.playlistCounts[id] = max(reported, len(ids), len(known))
+	d.countValidated[id] = true
+	if paged {
+		d.pageID, d.pageIDs, d.pageTotal = id, ids, d.playlistCounts[id]
+	}
+	return d.trackDetails(ctx, ids[:min(limit, len(ids))], known)
+}
+func (d *directTransport) trackDetails(ctx context.Context, ids []string, known map[string]directTrack) ([]directTrack, error) {
+	missing := []map[string]string{}
+	for _, id := range ids {
 		if known[id].item.ID == "" {
 			missing = append(missing, map[string]string{"id": id})
-		}
-		if len(ids) >= limit {
-			break
 		}
 	}
 	if len(missing) > 0 {
@@ -708,16 +775,11 @@ func (d *directTransport) tracks(ctx context.Context, id string, limit int) ([]d
 			}
 		}
 	}
-	if len(ids) > 0 {
-		out = []directTrack{}
-		for _, id := range ids {
-			if x := known[id]; x.item.ID != "" {
-				out = append(out, x)
-			}
+	out := []directTrack{}
+	for _, id := range ids {
+		if x := known[id]; x.item.ID != "" {
+			out = append(out, x)
 		}
-	}
-	if len(out) > limit {
-		out = out[:limit]
 	}
 	return out, nil
 }
@@ -845,14 +907,24 @@ func (d *directTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		d.mu.Lock()
 		image, e := d.imageFor(ctx, q.Get("id"))
+		coverPlaylist := d.covers[q.Get("id")].playlist
+		count := d.playlistCounts[coverPlaylist]
+		countOK := d.countValidated[coverPlaylist]
 		d.mu.Unlock()
 		if e != nil {
-			return directJSON(r, nil, e), nil
+			resp := directJSON(r, nil, e)
+			if method == "HEAD" && countOK {
+				resp.Header.Set("X-Playlist-Count", strconv.Itoa(count))
+			}
+			return resp, nil
 		}
 		version := directImageVersion(image)
 		// HEAD revalidates the image identity from metadata, without hitting the artwork CDN.
 		if method == "HEAD" {
 			resp := directResponse(r, 200, "application/octet-stream", nil)
+			if countOK {
+				resp.Header.Set("X-Playlist-Count", strconv.Itoa(count))
+			}
 			resp.Header.Set("ETag", version)
 			return resp, nil
 		}
@@ -900,10 +972,26 @@ func (d *directTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		value = map[string]string{"status": "signed_out"}
 	case method == "GET" && path == "/providers/netease/playlists":
 		value, e = d.list(ctx)
-	case method == "GET" && strings.HasPrefix(path, "/providers/netease/playlists/") && strings.HasSuffix(path, "/tracks"):
-		id := strings.TrimSuffix(strings.TrimPrefix(path, "/providers/netease/playlists/"), "/tracks")
+	case method == "GET" && strings.HasPrefix(path, "/providers/netease/playlists/"):
+		parts := strings.Split(strings.TrimPrefix(path, "/providers/netease/playlists/"), "/")
+		if len(parts) < 2 || len(parts) > 3 || parts[1] != "tracks" || !validID(parts[0]) {
+			e = dErr(404, "无此元数据接口")
+			break
+		}
+		id, offset := parts[0], 0
+		if len(parts) == 3 {
+			var err error
+			offset, err = strconv.Atoi(parts[2])
+			if err != nil || offset < 0 || offset%maxPlaylistTracks != 0 {
+				e = dErr(400, "无效页码")
+				break
+			}
+		}
 		var raw []directTrack
-		raw, e = d.tracks(ctx, id, 50)
+		raw, e = d.trackPage(ctx, id, offset, maxPlaylistTracks, true, len(parts) == 3)
+		if e != nil {
+			break
+		}
 		out := []track{}
 		paths := map[string]string{}
 		for _, x := range raw {
@@ -912,7 +1000,13 @@ func (d *directTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 				paths[x.item.ID] = path
 			}
 		}
-		value = tracksResponse{Tracks: out, CoverPaths: paths}
+		total := max(d.pageTotal, len(out)+offset)
+		available := len(d.pageIDs)
+		if id == directDailyID {
+			available = len(d.pageDaily)
+		}
+		value = tracksResponse{Tracks: out, CoverPaths: paths, Total: &total, Offset: offset, HasMore: offset+maxPlaylistTracks < available}
+
 	default:
 		e = dErr(404, "无此元数据接口")
 	}

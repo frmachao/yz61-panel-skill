@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -109,6 +110,10 @@ func allowedMetadataRoute(method, path string, query url.Values) bool {
 	if len(parts) == 4 && parts[0] == "providers" && parts[1] == "netease" && parts[2] == "login" {
 		return method == "GET" && validID(parts[3])
 	}
+	if len(parts) == 6 && parts[0] == "providers" && parts[1] == "netease" && parts[2] == "playlists" && validID(parts[3]) && parts[4] == "tracks" && method == "GET" {
+		offset, err := strconv.Atoi(parts[5])
+		return err == nil && offset >= 0 && offset%maxPlaylistTracks == 0
+	}
 	return len(parts) == 5 && parts[0] == "providers" && parts[1] == "netease" && parts[2] == "playlists" && validID(parts[3]) && parts[4] == "tracks" && method == "GET"
 }
 func (g *gateway) request(ctx context.Context, method, path string, query url.Values) (*http.Request, error) {
@@ -164,20 +169,22 @@ type descriptor struct {
 	Reason       string       `json:"reason,omitempty"`
 }
 type playlist struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Count     int    `json:"count"`
-	Type      string `json:"type"`
-	CoverFile string `json:"cover_file,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Count      int    `json:"count"`
+	CountKnown bool   `json:"count_known"`
+	Type       string `json:"type"`
+	CoverFile  string `json:"cover_file,omitempty"`
 }
 
 // Wire metadata never accepts a cover_file path from the gateway.
 type playlistWire struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Count     int    `json:"count"`
-	Type      string `json:"type"`
-	CoverPath string `json:"cover_path"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Count      int    `json:"count"`
+	CountKnown *bool  `json:"count_known,omitempty"`
+	Type       string `json:"type"`
+	CoverPath  string `json:"cover_path"`
 }
 type track struct {
 	Provider          string `json:"provider,omitempty"`
@@ -196,7 +203,13 @@ type playlistsResponse struct {
 	Nickname  string         `json:"nickname"`
 	Partial   bool           `json:"partial"`
 }
+
+const maxPlaylistTracks = 30
+
 type tracksResponse struct {
+	Offset     int               `json:"offset"`
+	HasMore    bool              `json:"has_more"`
+	Total      *int              `json:"total,omitempty"`
 	Tracks     []track           `json:"tracks"`
 	CoverPaths map[string]string `json:"cover_paths,omitempty"`
 }
