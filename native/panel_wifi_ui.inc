@@ -361,7 +361,8 @@ static void wifi_password_page(lv_obj_t *screen)
     }
     lv_obj_t *kb = lv_keyboard_create(screen);
     lv_obj_set_size(kb, 456, 228);
-    lv_obj_set_pos(kb, 12, 244);
+    /* LVGL keyboards default to bottom-middle alignment. Set our absolute layout. */
+    lv_obj_align(kb, LV_ALIGN_TOP_LEFT, 12, 244);
     lv_obj_set_style_pad_all(kb, 3, 0);
     lv_obj_set_style_pad_row(kb, 3, 0);
     lv_obj_set_style_pad_column(kb, 3, 0);

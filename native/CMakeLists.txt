@@ -10,3 +10,8 @@ add_executable(panel-client panel_client.c panel_local.c panel_touch.c panel_pow
 target_include_directories(panel-client PRIVATE ../.tools/src/cjson)
 target_link_libraries(panel-client PRIVATE lvgl m)
 add_executable(panel-probe probe.c)
+
+# LVGL pointer/geometry regression for the real password and rename pages.
+add_executable(test-panel-keyboard EXCLUDE_FROM_ALL ../tests/test_panel_keyboard.c panel_local.c panel_touch.c panel_power.c panel_settings.c panel_audio.c panel_wifi.c ../.tools/src/cjson/cJSON.c)
+target_include_directories(test-panel-keyboard PRIVATE ../.tools/src/cjson)
+target_link_libraries(test-panel-keyboard PRIVATE lvgl m)
